@@ -1,0 +1,125 @@
+name: Build Android AllPick Office & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install dependencies and sync Capacitor Android
+        run: |
+          npm ci
+          npm run cap:sync
+
+      - name: Prepare release signing keystore
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          KS_PATH="${RUNNER_TEMP}/allpick-office-release.p12"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            echo "ks_path=$KS_PATH" >> $GITHUB_OUTPUT
+            echo "store_pass=$STORE_PASS" >> $GITHUB_OUTPUT
+            echo "key_alias=$KEY_ALIAS" >> $GITHUB_OUTPUT
+            echo "key_pass=$KEY_PASS" >> $GITHUB_OUTPUT
+          else
+            EPHEMERAL_PASS=$(openssl rand -hex 16)
+            echo "::add-mask::$EPHEMERAL_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias allpick_office \
+              -storepass "$EPHEMERAL_PASS" \
+              -keypass "$EPHEMERAL_PASS" \
+              -dname "CN=AllPick Office, O=Allpick, C=KR"
+            echo "ks_path=$KS_PATH" >> $GITHUB_OUTPUT
+            echo "store_pass=$EPHEMERAL_PASS" >> $GITHUB_OUTPUT
+            echo "key_alias=allpick_office" >> $GITHUB_OUTPUT
+            echo "key_pass=$EPHEMERAL_PASS" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Build signed Release APK and Play Store AAB
+        env:
+          RELEASE_KEYSTORE_PATH: ${{ steps.signing.outputs.ks_path }}
+          RELEASE_STORE_PASSWORD: ${{ steps.signing.outputs.store_pass }}
+          RELEASE_KEY_ALIAS: ${{ steps.signing.outputs.key_alias }}
+          RELEASE_KEY_PASSWORD: ${{ steps.signing.outputs.key_pass }}
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+
+      - name: Verify Built Release APK Manifest & Signature
+        run: |
+          BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          echo "Using build-tools: $BUILD_TOOLS_DIR"
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          "$BUILD_TOOLS_DIR/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "MainActivity|com.allpick.office|FileProvider"
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$APK"
+          echo "RELEASE APK MANIFEST & SIGNATURE CHECK PASSED!"
+
+      - name: Package release artifacts & SHA-256
+        id: pkg
+        run: |
+          mkdir -p release-assets
+          TAG="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            TAG="1.0.0"
+          fi
+          cp android/app/build/outputs/apk/release/app-release.apk "release-assets/AllPickOffice-v${TAG}.apk"
+          cp android/app/build/outputs/bundle/release/app-release.aab "release-assets/AllPickOffice-v${TAG}.aab"
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+          echo "version=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Upload verified artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: allpick-office-android-v${{ steps.pkg.outputs.version }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: AllPick Office Android ${{ github.ref_name }} (Word·Excel·PPT 편집 & PDF 뷰어)
+          body: |
+            ## AllPick Office Android ${{ github.ref_name }}
+
+            **100% 기기 오프라인 처리(서버 전송 없음)** 무료 오피스 365 편집기 & PDF 뷰어입니다.
+            - Word (`.docx`) 열기 · 서식/표/이미지 편집 · 다시 `.docx` 저장
+            - Excel (`.xlsx`) 다중 시트 · 수식 계산 · 셀 스타일 편집 · 다시 `.xlsx` 저장
+            - PowerPoint (`.pptx`) 원본 테마 유지 텍스트/이미지/슬라이드 수정 · 다시 `.pptx` 저장
+            - PDF (`.pdf`) 고해상도 오프라인 뷰어 · 확대/축소 · 회전 · 텍스트 검색
+          files: |
+            release-assets/AllPickOffice-*.apk
+            release-assets/AllPickOffice-*.aab
+            release-assets/SHA256SUMS.txt

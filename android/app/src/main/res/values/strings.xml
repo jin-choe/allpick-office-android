@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">AllPick Office</string>
+    <string name="title_activity_main">AllPick Office</string>
+    <string name="package_name">com.allpick.office</string>
+    <string name="custom_url_scheme">com.allpick.office</string>
+</resources>

@@ -17,6 +17,8 @@ export interface PptParagraph {
   italic: boolean;
   color: string;
   lineHeight?: number;
+  spaceBeforePt?: number;
+  spaceAfterPt?: number;
   bullet?: boolean;
 }
 
@@ -37,6 +39,8 @@ export interface PptTextElement {
   color: string; // #RRGGBB
   align: 'left' | 'center' | 'right';
   vAlign: 'top' | 'middle' | 'bottom';
+  wrapMode?: 'square' | 'none';
+  autofit?: 'norm' | 'shape' | 'none';
   paddingPt?: { t: number; r: number; b: number; l: number };
   fillColor?: string; // #RRGGBB or rgba
   borderColor?: string;
@@ -72,6 +76,9 @@ export interface PptTableCell {
   color: string;
   bold: boolean;
   fontSizePt: number;
+  colSpan?: number;
+  rowSpan?: number;
+  skip?: boolean;
 }
 
 export interface PptTableElement {
@@ -82,6 +89,7 @@ export interface PptTableElement {
   y: number;
   w: number;
   h: number;
+  colWidthPcts?: number[];
   rows: PptTableCell[][];
   modified?: boolean;
 }
@@ -774,10 +782,12 @@ export class PptxSession {
             const shapeGeom: 'rect' | 'roundRect' | 'ellipse' =
               prst === 'ellipse' ? 'ellipse' : prst.toLowerCase().includes('round') ? 'roundRect' : 'rect';
 
-            // Parse text body with full OOXML font-size inheritance + normAutofit scaling + per-run styling
+            // Parse text body with full OOXML font-size inheritance + bodyPr wrap/autofit + per-run styling
             const txBody = getDirectChildByLocalName(child, 'txBody');
             const paragraphs: PptParagraph[] = [];
             let vAlign: 'top' | 'middle' | 'bottom' = 'top';
+            let wrapMode: 'square' | 'none' = 'square';
+            let autofit: 'norm' | 'shape' | 'none' = 'none';
             let paddingPt = { t: 3.6, r: 7.2, b: 3.6, l: 7.2 };
 
             if (txBody) {
@@ -785,6 +795,10 @@ export class PptxSession {
               const anchor = bodyPr?.getAttribute('anchor');
               if (anchor === 'ctr') vAlign = 'middle';
               else if (anchor === 'b') vAlign = 'bottom';
+
+              if (bodyPr?.getAttribute('wrap') === 'none') {
+                wrapMode = 'none';
+              }
 
               if (bodyPr) {
                 const lIns = bodyPr.getAttribute('lIns');
@@ -799,13 +813,22 @@ export class PptxSession {
                 };
               }
 
-              // PowerPoint auto-shrink scale (<a:normAutofit fontScale="65000"/> -> 0.65)
+              // PowerPoint autofit (<a:normAutofit fontScale="65000" lnSpcReduction="20000"/> | <a:spAutoFit/> | <a:noAutofit/>)
               const normAutofit = bodyPr ? getDirectChildByLocalName(bodyPr, 'normAutofit') : undefined;
+              const spAutoFit = bodyPr ? getDirectChildByLocalName(bodyPr, 'spAutoFit') : undefined;
+              if (normAutofit) autofit = 'norm';
+              else if (spAutoFit) autofit = 'shape';
+
               const rawFontScale = Number(normAutofit?.getAttribute('fontScale') ?? 100000);
               const fontScale =
                 Number.isFinite(rawFontScale) && rawFontScale > 0
                   ? Math.max(0.25, Math.min(1.5, rawFontScale / 100000))
                   : 1;
+              const rawLnSpcRed = Number(normAutofit?.getAttribute('lnSpcReduction') ?? 0);
+              const lnSpcReduction =
+                Number.isFinite(rawLnSpcRed) && rawLnSpcRed > 0
+                  ? Math.max(0, Math.min(0.45, rawLnSpcRed / 100000))
+                  : 0;
 
               const shapeLstStyles = extractLevelStyleMap(
                 getDirectChildByLocalName(txBody, 'lstStyle'),
@@ -850,16 +873,45 @@ export class PptxSession {
                 applyLevelStyleMap(resolved, shapeLstStyles, lvl);
                 applyLevelStyle(resolved, extractLevelStyleFromPPr(pPr, themeColors));
 
-                // Line spacing
-                let lineHeight = 1.18;
+                // Line spacing & paragraph spacing (supports spcPct, spcPts, lnSpcReduction)
+                let lineHeight = 1.15;
                 const lnSpc = pPr ? getDirectChildByLocalName(pPr, 'lnSpc') : undefined;
                 const spcPct = lnSpc ? getDirectChildByLocalName(lnSpc, 'spcPct') : undefined;
+                const spcPts = lnSpc ? getDirectChildByLocalName(lnSpc, 'spcPts') : undefined;
                 if (spcPct?.getAttribute('val')) {
                   const pct = Number(spcPct.getAttribute('val')) / 100000;
                   if (Number.isFinite(pct) && pct > 0.5) {
-                    lineHeight = Math.max(0.95, Math.min(1.85, pct * 1.15));
+                    lineHeight = Math.max(0.95, Math.min(1.85, pct * 1.12));
+                  }
+                } else if (spcPts?.getAttribute('val')) {
+                  const pts = Number(spcPts.getAttribute('val')) / 100;
+                  if (Number.isFinite(pts) && pts > 4 && resolved.fontSizePt > 0) {
+                    lineHeight = Math.max(0.95, Math.min(2.0, pts / resolved.fontSizePt));
                   }
                 }
+                if (lnSpcReduction > 0) {
+                  lineHeight = Math.max(0.95, Math.round((lineHeight - lnSpcReduction) * 100) / 100);
+                }
+
+                const parseParaSpacePt = (tagName: string): number | undefined => {
+                  const sp = pPr ? getDirectChildByLocalName(pPr, tagName) : undefined;
+                  if (!sp) return undefined;
+                  const ptsEl = getDirectChildByLocalName(sp, 'spcPts');
+                  if (ptsEl?.getAttribute('val')) {
+                    const v = Number(ptsEl.getAttribute('val')) / 100;
+                    if (Number.isFinite(v) && v >= 0) return Math.min(40, v * fontScale);
+                  }
+                  const pctEl = getDirectChildByLocalName(sp, 'spcPct');
+                  if (pctEl?.getAttribute('val')) {
+                    const pct = Number(pctEl.getAttribute('val')) / 100000;
+                    if (Number.isFinite(pct) && pct >= 0) {
+                      return Math.min(36, Math.round(resolved.fontSizePt * fontScale * pct * 10) / 10);
+                    }
+                  }
+                  return undefined;
+                };
+                const spaceBeforePt = parseParaSpacePt('spcBef');
+                const spaceAfterPt = parseParaSpacePt('spcAft');
 
                 const hasBullet =
                   Boolean(pPr && (getDirectChildByLocalName(pPr, 'buChar') || getDirectChildByLocalName(pPr, 'buAutoNum'))) &&
@@ -926,6 +978,8 @@ export class PptxSession {
                   italic: primaryRun?.italic ?? resolved.italic,
                   color: primaryRun?.color ?? resolved.color,
                   lineHeight,
+                  spaceBeforePt,
+                  spaceAfterPt,
                   bullet: hasBullet && lineText.trim().length > 0,
                 });
               }
@@ -969,6 +1023,8 @@ export class PptxSession {
               color: firstNonEmpty?.color ?? '#0F172A',
               align: firstNonEmpty?.align ?? 'left',
               vAlign,
+              wrapMode,
+              autofit,
               paddingPt,
               fillColor,
               borderColor,
@@ -1027,20 +1083,44 @@ export class PptxSession {
             };
             if (box.cx <= 0 || box.cy <= 0) continue;
 
+            // Parse <a:tblGrid>/<a:gridCol> for exact PowerPoint table column widths
+            const tblGrid = getDirectChildByLocalName(tbl, 'tblGrid');
+            const gridCols = tblGrid
+              ? getDirectChildrenByLocalName(tblGrid, 'gridCol').map((gc) => Number(gc.getAttribute('w') ?? 0))
+              : [];
+            const totalGridW = gridCols.reduce((sum, w) => sum + (w > 0 ? w : 0), 0);
+            const colWidthPcts =
+              totalGridW > 0
+                ? gridCols.map((w) => Math.max(3, Math.round((w / totalGridW) * 1000) / 10))
+                : undefined;
+
             const rows: PptTableCell[][] = [];
             for (const tr of getDirectChildrenByLocalName(tbl, 'tr')) {
               const rowCells: PptTableCell[] = [];
               for (const tc of getDirectChildrenByLocalName(tr, 'tc')) {
+                const hMerge = tc.getAttribute('hMerge') === '1' || tc.getAttribute('hMerge') === 'true';
+                const vMerge = tc.getAttribute('vMerge') === '1' || tc.getAttribute('vMerge') === 'true';
+                const colSpan = Math.max(1, Number(tc.getAttribute('gridSpan') ?? 1));
+                const rowSpan = Math.max(1, Number(tc.getAttribute('rowSpan') ?? 1));
                 const tcPr = getDirectChildByLocalName(tc, 'tcPr');
                 const cellFill = extractFillColor(tcPr, themeColors);
                 const tEls = getElementsByLocalName(tc, 't');
                 const cellText = tEls.map((t) => t.textContent ?? '').join('');
                 const firstRPr = getElementsByLocalName(tc, 'rPr')[0];
                 const sz = Number(firstRPr?.getAttribute('sz') ?? 0);
-                const fontSizePt = sz > 0 ? Math.round(sz / 100) : 12;
+                const fontSizePt = sz > 0 ? Math.round((sz / 100) * 10) / 10 : 12;
                 const bold = firstRPr?.getAttribute('b') === '1';
                 const color = resolveColorFromContainer(firstRPr, themeColors) || '#0F172A';
-                rowCells.push({ text: cellText, fillColor: cellFill, color, bold, fontSizePt });
+                rowCells.push({
+                  text: cellText,
+                  fillColor: cellFill,
+                  color,
+                  bold,
+                  fontSizePt,
+                  colSpan,
+                  rowSpan,
+                  skip: hMerge || vMerge,
+                });
               }
               if (rowCells.length > 0) rows.push(rowCells);
             }
@@ -1054,6 +1134,7 @@ export class PptxSession {
                 y: (box.y / slideHeightEmu) * 100,
                 w: Math.max(5, (box.cx / slideWidthEmu) * 100),
                 h: Math.max(5, (box.cy / slideHeightEmu) * 100),
+                colWidthPcts,
                 rows,
               });
             }

@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignLeft,
@@ -72,6 +72,367 @@ const TEXT_COLOR_SWATCHES = ['#0F172A', '#FFFFFF', '#1E40AF', '#DC2626', '#04785
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 3.0;
 const PT_TO_PX = 96 / 72;
+const PPT_FONT_STACK = "'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif";
+
+/**
+ * Two-pass DOM auto-fit text box for PowerPoint slides.
+ * Measures exact unscaled 96-DPI text layout before paint (useLayoutEffect) and smoothly
+ * adjusts --fit-scale so Android/web font metrics differences NEVER clip text or push
+ * tight single-line titles onto an unwanted second line.
+ */
+function PptTextBox({
+  el,
+  baseStyle,
+  isInteractive,
+  isSelected,
+  showSearch,
+  searchQuery,
+  onSelect,
+}: {
+  el: PptTextElement;
+  baseStyle: React.CSSProperties;
+  isInteractive: boolean;
+  isSelected: boolean;
+  showSearch: boolean;
+  searchQuery: string;
+  onSelect: () => void;
+}) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [fitScale, setFitScale] = useState(1);
+
+  const pad = el.paddingPt ?? { t: 3.6, r: 7.2, b: 3.6, l: 7.2 };
+  const isNoWrap = el.wrapMode === 'none';
+  const isTransparentAutoShape = el.autofit === 'shape' && !el.fillColor && !el.borderColor;
+  const sig = `${el.id}|${el.text}|${el.fontSize}|${el.w.toFixed(2)}|${el.h.toFixed(2)}|${el.wrapMode ?? 'square'}|${el.autofit ?? 'none'}`;
+
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const content = contentRef.current;
+    if (!box || !content || !el.hasText) {
+      setFitScale(1);
+      return;
+    }
+
+    content.style.setProperty('--fit-scale', '1');
+
+    const padX = (pad.l + pad.r) * PT_TO_PX;
+    const padY = (pad.t + pad.b) * PT_TO_PX;
+    const availW = Math.max(8, box.clientWidth - padX);
+    const availH = Math.max(8, box.clientHeight - padY);
+
+    // 1. Single-line anti-orphan guard: if a single-paragraph text box wrapped only slightly
+    // (<= 18% wider than box) due to Android Noto Sans KR vs Windows Malgun Gothic metrics,
+    // gently shrink just enough to keep it on one crisp line!
+    if (
+      !isNoWrap &&
+      el.paragraphs.length === 1 &&
+      !el.paragraphs[0].text.includes('\n') &&
+      el.paragraphs[0].text.trim().length > 0 &&
+      el.paragraphs[0].text.trim().length <= 50
+    ) {
+      const pEl = content.firstElementChild as HTMLElement | null;
+      if (pEl) {
+        const prevWs = pEl.style.whiteSpace;
+        pEl.style.whiteSpace = 'nowrap';
+        const singleLineW = pEl.scrollWidth;
+        const singleLineH = pEl.scrollHeight;
+        pEl.style.whiteSpace = prevWs;
+
+        // If it wrapped at 1.0 (scrollHeight > singleLineH * 1.4) yet barely exceeded availW (<= 1.18x),
+        // snap it cleanly back onto 1 line!
+        if (
+          content.scrollHeight > singleLineH * 1.4 &&
+          singleLineW > availW &&
+          singleLineW <= availW * 1.18 &&
+          availH <= singleLineH * 2.2
+        ) {
+          const snapScale = Math.max(0.82, Math.floor(((availW - 2) / singleLineW) * 1000) / 1000);
+          content.style.setProperty('--fit-scale', String(snapScale));
+          if (content.scrollHeight <= availH + 2 && content.scrollWidth <= availW + 2) {
+            setFitScale(snapScale);
+            return;
+          }
+          content.style.setProperty('--fit-scale', '1');
+        }
+      }
+    }
+
+    const doesOverflow = () => {
+      const sw = content.scrollWidth;
+      const sh = content.scrollHeight;
+      if (isNoWrap) {
+        return sw > availW + 2 || (!isTransparentAutoShape && sh > availH + 2);
+      }
+      if (isTransparentAutoShape) {
+        return sw > availW + 2;
+      }
+      return sh > availH + 2 || sw > availW + 2;
+    };
+
+    if (!doesOverflow()) {
+      setFitScale(1);
+      return;
+    }
+
+    // 2. Two-pass binary search for exact optimal --fit-scale (0.42 ~ 1.0, 7 steps = <0.5ms before paint)
+    let lo = isTransparentAutoShape ? 0.72 : 0.42;
+    let hi = 1.0;
+    let best = lo;
+    for (let iter = 0; iter < 7; iter++) {
+      const mid = Math.round(((lo + hi) / 2) * 1000) / 1000;
+      content.style.setProperty('--fit-scale', String(mid));
+      if (doesOverflow()) {
+        hi = mid;
+      } else {
+        best = mid;
+        lo = mid;
+      }
+    }
+
+    const finalScale = Math.round(best * 1000) / 1000;
+    content.style.setProperty('--fit-scale', String(finalScale));
+    setFitScale(finalScale);
+  }, [sig, el.hasText, isNoWrap, isTransparentAutoShape, pad.l, pad.r, pad.t, pad.b]);
+
+  const radiusStyle =
+    el.shapeGeom === 'ellipse'
+      ? '9999px'
+      : el.shapeGeom === 'roundRect'
+        ? '10px'
+        : '0px';
+  const justifyContent =
+    el.vAlign === 'middle' ? 'center' : el.vAlign === 'bottom' ? 'flex-end' : 'flex-start';
+
+  // Avoid harsh clipping on transparent text boxes & shape-autofit text boxes
+  const overflowMode: React.CSSProperties['overflow'] =
+    isTransparentAutoShape || (isNoWrap && !el.fillColor && !el.borderColor)
+      ? 'visible'
+      : 'hidden';
+
+  return (
+    <div
+      ref={boxRef}
+      data-ppt-textbox="true"
+      data-fit-scale={fitScale}
+      onClick={
+        isInteractive
+          ? (e) => {
+              e.stopPropagation();
+              onSelect();
+            }
+          : undefined
+      }
+      style={{
+        ...baseStyle,
+        height: isTransparentAutoShape ? 'auto' : baseStyle.height,
+        minHeight: isTransparentAutoShape ? baseStyle.height : undefined,
+        backgroundColor: el.fillColor || 'transparent',
+        border: el.borderColor ? `1.5px solid ${el.borderColor}` : undefined,
+        borderRadius: radiusStyle,
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent,
+        padding: `${pad.t * PT_TO_PX}px ${pad.r * PT_TO_PX}px ${pad.b * PT_TO_PX}px ${pad.l * PT_TO_PX}px`,
+        overflow: overflowMode,
+        boxSizing: 'border-box',
+        fontFamily: PPT_FONT_STACK,
+        letterSpacing: '-0.02em',
+      }}
+      className={`${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
+        isSelected
+          ? 'ring-4 ring-orange-500 ring-offset-2'
+          : isInteractive && el.hasText
+            ? 'hover:ring-2 hover:ring-orange-400/70'
+            : ''
+      }`}
+    >
+      {el.hasText && (
+        <div
+          ref={contentRef}
+          style={{ ['--fit-scale' as string]: String(fitScale), width: '100%' }}
+        >
+          {el.paragraphs.map((p, pIdx) => {
+            const paraFontPx = p.fontSizePt * PT_TO_PX;
+            const hasRuns = p.runs && p.runs.length > 0;
+            const marginTopPx = pIdx > 0 && p.spaceBeforePt ? p.spaceBeforePt * PT_TO_PX : 0;
+            const marginBottomPx = p.spaceAfterPt ? p.spaceAfterPt * PT_TO_PX : 0;
+            return (
+              <div
+                key={pIdx}
+                style={{
+                  fontSize: `calc(${paraFontPx}px * var(--fit-scale, 1))`,
+                  lineHeight: p.lineHeight ?? 1.15,
+                  marginTop: marginTopPx ? `calc(${marginTopPx}px * var(--fit-scale, 1))` : undefined,
+                  marginBottom: marginBottomPx ? `calc(${marginBottomPx}px * var(--fit-scale, 1))` : undefined,
+                  color: p.color,
+                  fontWeight: p.bold ? 700 : 400,
+                  fontStyle: p.italic ? 'italic' : 'normal',
+                  textAlign: p.align,
+                  whiteSpace: isNoWrap ? 'nowrap' : 'pre-wrap',
+                  wordBreak: 'normal',
+                  overflowWrap: isNoWrap ? 'normal' : 'break-word',
+                }}
+              >
+                {p.bullet ? '• ' : ''}
+                {hasRuns
+                  ? p.runs!.map((r, rIdx) => (
+                      <span
+                        key={rIdx}
+                        style={{
+                          fontSize: `calc(${r.fontSizePt * PT_TO_PX}px * var(--fit-scale, 1))`,
+                          fontWeight: r.bold ? 700 : 400,
+                          fontStyle: r.italic ? 'italic' : 'normal',
+                          color: r.color,
+                        }}
+                      >
+                        {showSearch && searchQuery.trim()
+                          ? renderHighlightedText(r.text, searchQuery)
+                          : r.text}
+                      </span>
+                    ))
+                  : showSearch && searchQuery.trim()
+                    ? renderHighlightedText(p.text || '\u00A0', searchQuery)
+                    : p.text || '\u00A0'}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * PowerPoint Table renderer with exact <a:tblGrid> colgroup widths + Two-Pass DOM Auto-Fit
+ * so table cells never squash or clip text on mobile/web fonts.
+ */
+function PptTableBox({
+  el,
+  baseStyle,
+  isInteractive,
+  isSelected,
+  showSearch,
+  searchQuery,
+  onSelect,
+}: {
+  el: PptTableElement;
+  baseStyle: React.CSSProperties;
+  isInteractive: boolean;
+  isSelected: boolean;
+  showSearch: boolean;
+  searchQuery: string;
+  onSelect: () => void;
+}) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const tblRef = useRef<HTMLTableElement>(null);
+  const [tblScale, setTblScale] = useState(1);
+
+  const sig = `${el.id}|${el.rows.length}|${el.w.toFixed(2)}|${el.h.toFixed(2)}|${el.rows
+    .map((r) => r.map((c) => c.text).join('|'))
+    .join(';')}`;
+
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const tbl = tblRef.current;
+    if (!box || !tbl) {
+      setTblScale(1);
+      return;
+    }
+
+    tbl.style.setProperty('--tbl-fit-scale', '1');
+    const availW = box.clientWidth;
+    const availH = box.clientHeight;
+    if (availW <= 0 || availH <= 0) return;
+
+    const overflows = () => tbl.scrollHeight > availH + 2 || tbl.scrollWidth > availW + 2;
+    if (!overflows()) {
+      setTblScale(1);
+      return;
+    }
+
+    let lo = 0.48;
+    let hi = 1.0;
+    let best = lo;
+    for (let i = 0; i < 6; i++) {
+      const mid = Math.round(((lo + hi) / 2) * 1000) / 1000;
+      tbl.style.setProperty('--tbl-fit-scale', String(mid));
+      if (overflows()) hi = mid;
+      else {
+        best = mid;
+        lo = mid;
+      }
+    }
+    const finalScale = Math.round(best * 1000) / 1000;
+    tbl.style.setProperty('--tbl-fit-scale', String(finalScale));
+    setTblScale(finalScale);
+  }, [sig]);
+
+  return (
+    <div
+      ref={boxRef}
+      data-ppt-table="true"
+      data-fit-scale={tblScale}
+      onClick={
+        isInteractive
+          ? (e) => {
+              e.stopPropagation();
+              onSelect();
+            }
+          : undefined
+      }
+      style={{ ...baseStyle, fontFamily: PPT_FONT_STACK, letterSpacing: '-0.02em' }}
+      className={`overflow-hidden ${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
+        isSelected
+          ? 'ring-4 ring-emerald-500 ring-offset-2'
+          : isInteractive
+            ? 'hover:ring-2 hover:ring-emerald-400'
+            : ''
+      }`}
+    >
+      <table
+        ref={tblRef}
+        style={{ ['--tbl-fit-scale' as string]: String(tblScale) }}
+        className="h-full w-full border-collapse table-fixed"
+      >
+        {el.colWidthPcts && el.colWidthPcts.length > 0 && (
+          <colgroup>
+            {el.colWidthPcts.map((pct, idx) => (
+              <col key={idx} style={{ width: `${pct}%` }} />
+            ))}
+          </colgroup>
+        )}
+        <tbody>
+          {el.rows.map((row, ri) => (
+            <tr key={ri}>
+              {row.map((cell, ci) =>
+                cell.skip ? null : (
+                  <td
+                    key={ci}
+                    colSpan={cell.colSpan && cell.colSpan > 1 ? cell.colSpan : undefined}
+                    rowSpan={cell.rowSpan && cell.rowSpan > 1 ? cell.rowSpan : undefined}
+                    style={{
+                      backgroundColor: cell.fillColor || 'rgba(255,255,255,0.85)',
+                      color: cell.color,
+                      fontWeight: cell.bold ? 700 : 400,
+                      fontSize: `calc(${cell.fontSizePt * PT_TO_PX}px * var(--tbl-fit-scale, 1))`,
+                      lineHeight: 1.15,
+                    }}
+                    className="overflow-hidden border border-slate-300/80 px-1.5 py-0.5 align-middle break-words"
+                  >
+                    {showSearch && searchQuery.trim()
+                      ? renderHighlightedText(cell.text, searchQuery)
+                      : cell.text}
+                  </td>
+                ),
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEditor(
   { data, onDirtyChange },
@@ -617,135 +978,30 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
 
     if (el.kind === 'table') {
       return (
-        <div
+        <PptTableBox
           key={el.id}
-          onClick={
-            isInteractive
-              ? (e) => {
-                  e.stopPropagation();
-                  setSelectedId(el.id);
-                }
-              : undefined
-          }
-          style={baseStyle}
-          className={`overflow-hidden ${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
-            isSelected ? 'ring-4 ring-emerald-500 ring-offset-2' : isInteractive ? 'hover:ring-2 hover:ring-emerald-400' : ''
-          }`}
-        >
-          <table className="h-full w-full border-collapse table-fixed">
-            <tbody>
-              {el.rows.map((row, ri) => (
-                <tr key={ri}>
-                  {row.map((cell, ci) => (
-                    <td
-                      key={ci}
-                      style={{
-                        backgroundColor: cell.fillColor || 'rgba(255,255,255,0.85)',
-                        color: cell.color,
-                        fontWeight: cell.bold ? 700 : 400,
-                        fontSize: `${cell.fontSizePt * PT_TO_PX}px`,
-                        lineHeight: 1.18,
-                      }}
-                      className="overflow-hidden border border-slate-300/80 px-2 py-1 align-middle break-words"
-                    >
-                      {showSearch && searchQuery.trim()
-                        ? renderHighlightedText(cell.text, searchQuery)
-                        : cell.text}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+          el={el}
+          baseStyle={baseStyle}
+          isInteractive={isInteractive}
+          isSelected={isSelected}
+          showSearch={showSearch}
+          searchQuery={searchQuery}
+          onSelect={() => setSelectedId(el.id)}
+        />
       );
     }
 
-    // Shape / Text box rendered at exact 96-DPI PowerPoint proportions
-    const radiusStyle =
-      el.shapeGeom === 'ellipse'
-        ? '9999px'
-        : el.shapeGeom === 'roundRect'
-          ? '10px'
-          : '0px';
-    const justifyContent =
-      el.vAlign === 'middle' ? 'center' : el.vAlign === 'bottom' ? 'flex-end' : 'flex-start';
-    const pad = el.paddingPt ?? { t: 3.6, r: 7.2, b: 3.6, l: 7.2 };
-
     return (
-      <div
+      <PptTextBox
         key={el.id}
-        onClick={
-          isInteractive
-            ? (e) => {
-                e.stopPropagation();
-                setSelectedId(el.id);
-              }
-            : undefined
-        }
-        style={{
-          ...baseStyle,
-          backgroundColor: el.fillColor || 'transparent',
-          border: el.borderColor ? `1.5px solid ${el.borderColor}` : undefined,
-          borderRadius: radiusStyle,
-          display: 'flex',
-          flexDirection: 'column',
-          justifyContent,
-          padding: `${pad.t * PT_TO_PX}px ${pad.r * PT_TO_PX}px ${pad.b * PT_TO_PX}px ${pad.l * PT_TO_PX}px`,
-          overflow: 'hidden',
-          boxSizing: 'border-box',
-        }}
-        className={`${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
-          isSelected
-            ? 'ring-4 ring-orange-500 ring-offset-2'
-            : isInteractive && el.hasText
-              ? 'hover:ring-2 hover:ring-orange-400/70'
-              : ''
-        }`}
-      >
-        {el.hasText &&
-          el.paragraphs.map((p, pIdx) => {
-            const paraFontPx = p.fontSizePt * PT_TO_PX;
-            const hasRuns = p.runs && p.runs.length > 0;
-            return (
-              <div
-                key={pIdx}
-                style={{
-                  fontSize: `${paraFontPx}px`,
-                  lineHeight: p.lineHeight ?? 1.18,
-                  color: p.color,
-                  fontWeight: p.bold ? 700 : 400,
-                  fontStyle: p.italic ? 'italic' : 'normal',
-                  textAlign: p.align,
-                  wordBreak: 'keep-all',
-                  overflowWrap: 'break-word',
-                  whiteSpace: 'pre-wrap',
-                }}
-              >
-                {p.bullet ? '• ' : ''}
-                {hasRuns
-                  ? p.runs!.map((r, rIdx) => (
-                      <span
-                        key={rIdx}
-                        style={{
-                          fontSize: `${r.fontSizePt * PT_TO_PX}px`,
-                          fontWeight: r.bold ? 700 : 400,
-                          fontStyle: r.italic ? 'italic' : 'normal',
-                          color: r.color,
-                        }}
-                      >
-                        {showSearch && searchQuery.trim()
-                          ? renderHighlightedText(r.text, searchQuery)
-                          : r.text}
-                      </span>
-                    ))
-                  : showSearch && searchQuery.trim()
-                    ? renderHighlightedText(p.text || '\u00A0', searchQuery)
-                    : p.text || '\u00A0'}
-              </div>
-            );
-          })}
-      </div>
+        el={el}
+        baseStyle={baseStyle}
+        isInteractive={isInteractive}
+        isSelected={isSelected}
+        showSearch={showSearch}
+        searchQuery={searchQuery}
+        onSelect={() => setSelectedId(el.id)}
+      />
     );
   };
 

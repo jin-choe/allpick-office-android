@@ -1,5 +1,6 @@
 package com.allpick.office;
 
+import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -8,11 +9,67 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 @CapacitorPlugin(name = "AdMobBridge")
 public class AdMobBridgePlugin extends Plugin {
     @PluginMethod
+    public void showBeforeAction(PluginCall call) {
+        if (getActivity() instanceof MainActivity) {
+            final MainActivity activity = (MainActivity) getActivity();
+            activity.runOnUiThread(() -> activity.showBeforeAction(call::resolve));
+            return;
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
     public void notifyAction(PluginCall call) {
         if (getActivity() instanceof MainActivity) {
             final MainActivity activity = (MainActivity) getActivity();
             activity.runOnUiThread(activity::maybeShowPoliteInterstitial);
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void getBillingStatus(PluginCall call) {
+        JSObject res = new JSObject();
+        boolean isAdFree = getContext() != null && AdFreeBillingManager.isAdFree(getContext());
+        res.put("isAdFree", isAdFree);
+        res.put("productId", AdFreeBillingManager.PRODUCT_ID_AD_FREE);
+        res.put("monthlyPrice", AdFreeBillingManager.getMonthlyPriceLabel());
+        res.put("yearlyPrice", AdFreeBillingManager.getYearlyPriceLabel());
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void purchaseSubscription(PluginCall call) {
+        String plan = call.getString("plan", AdFreeBillingManager.BASE_PLAN_MONTHLY);
+        if (!(getActivity() instanceof MainActivity)) {
+            JSObject res = new JSObject();
+            res.put("ok", false);
+            res.put("message", "Android 앱에서만 Google Play 구독을 진행할 수 있습니다.");
+            call.resolve(res);
+            return;
+        }
+        final MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(() -> AdFreeBillingManager.launchSubscription(activity, plan, (ok, message) -> {
+            JSObject res = new JSObject();
+            res.put("ok", ok);
+            res.put("message", message);
+            res.put("isAdFree", AdFreeBillingManager.isAdFree(activity));
+            call.resolve(res);
+        }));
+    }
+
+    @PluginMethod
+    public void restorePurchases(PluginCall call) {
+        if (getContext() == null) {
+            JSObject res = new JSObject();
+            res.put("isAdFree", false);
+            call.resolve(res);
+            return;
+        }
+        AdFreeBillingManager.refreshPurchases(isAdFree -> {
+            JSObject res = new JSObject();
+            res.put("isAdFree", isAdFree);
+            call.resolve(res);
+        });
     }
 }

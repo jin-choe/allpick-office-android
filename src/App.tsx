@@ -4,6 +4,7 @@ import { Capacitor } from '@capacitor/core';
 import {
   ArrowLeft,
   CheckCircle2,
+  Crown,
   FileSpreadsheet,
   FileText,
   FolderOpen,
@@ -12,6 +13,7 @@ import {
   Share2,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   detectDocKind,
@@ -40,7 +42,14 @@ import {
   listenExternalFiles,
   type IncomingExternalFile,
 } from './services/nativeFileIntent';
-import { notifyAdAction } from './services/nativeAds';
+import {
+  getBillingStatus,
+  notifyAdAction,
+  purchaseAdFree,
+  restoreAdFreePurchases,
+  showPreUseAd,
+  type BillingStatus,
+} from './services/nativeAds';
 import {
   createBlankDocument,
   createNewDocxBytes,
@@ -68,6 +77,14 @@ export default function App() {
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [showExitModal, setShowExitModal] = useState(false);
+  const [showProModal, setShowProModal] = useState(false);
+  const [billingStatus, setBillingStatus] = useState<BillingStatus>({
+    isAdFree: false,
+    productId: 'allpick_ad_free',
+    monthlyPrice: '₩5,000 / 월',
+    yearlyPrice: '₩30,000 / 년',
+  });
+  const [billingBusy, setBillingBusy] = useState(false);
 
   const editorRef = useRef<EditorHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -78,9 +95,11 @@ export default function App() {
   const activeDocRef = useRef<OpenedDocument | null>(null);
   const isDirtyRef = useRef<boolean>(false);
   const showExitModalRef = useRef<boolean>(false);
+  const showProModalRef = useRef<boolean>(false);
   activeDocRef.current = activeDoc;
   isDirtyRef.current = isDirty;
   showExitModalRef.current = showExitModal;
+  showProModalRef.current = showProModal;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -142,9 +161,15 @@ export default function App() {
     [openDocumentRecord, showToast],
   );
 
+  const refreshBilling = useCallback(async () => {
+    const status = await getBillingStatus();
+    setBillingStatus(status);
+  }, []);
+
   useEffect(() => {
     refreshRecent();
-  }, [refreshRecent]);
+    refreshBilling();
+  }, [refreshRecent, refreshBilling]);
 
   // Listen for files opened via Android "Open With" / Share Intent
   useEffect(() => {
@@ -194,6 +219,10 @@ export default function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     const listenerPromise = CapApp.addListener('backButton', () => {
+      if (showProModalRef.current) {
+        setShowProModal(false);
+        return;
+      }
       if (showExitModalRef.current) {
         setShowExitModal(false);
         return;
@@ -218,6 +247,7 @@ export default function App() {
   }, [requestBackToHome, showToast]);
 
   const handleOpenFileClick = async () => {
+    await showPreUseAd();
     const win = window as unknown as {
       showOpenFilePicker?: (opts: unknown) => Promise<FileSystemFileHandle[]>;
     };
@@ -283,6 +313,7 @@ export default function App() {
 
   const handleCreateBlank = async (kind: Exclude<DocKind, 'pdf'>) => {
     try {
+      await showPreUseAd();
       const bytes = await createBlankDocument(kind);
       const defaultNames: Record<Exclude<DocKind, 'pdf'>, string> = {
         docx: '새_문서.docx',
@@ -304,6 +335,7 @@ export default function App() {
 
   const handleOpenSample = async (kind: DocKind) => {
     try {
+      await showPreUseAd();
       let bytes: Uint8Array;
       let name: string;
       if (kind === 'docx') {
@@ -333,6 +365,7 @@ export default function App() {
   };
 
   const handleOpenRecent = async (id: string) => {
+    await showPreUseAd();
     const loaded = await loadDocumentFromDb(id);
     if (!loaded) {
       showToast('파일을 찾을 수 없습니다.');
@@ -418,10 +451,35 @@ export default function App() {
       const normalizedName = ensureExtension(activeDoc.name, activeDoc.kind);
       const res = await exportOrShareFile(normalizedName, activeDoc.kind, bytes);
       showToast(res.message);
+      notifyAdAction();
     } catch (err) {
       showToast(err instanceof Error ? err.message : '내보내기 중 오류가 발생했습니다.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSubscribe = async (plan: 'monthly' | 'yearly') => {
+    setBillingBusy(true);
+    try {
+      const res = await purchaseAdFree(plan);
+      if (res.message) showToast(res.message);
+      await refreshBilling();
+      if (res.isAdFree) setShowProModal(false);
+    } finally {
+      setBillingBusy(false);
+    }
+  };
+
+  const handleRestorePurchases = async () => {
+    setBillingBusy(true);
+    try {
+      const isAdFree = await restoreAdFreePurchases();
+      await refreshBilling();
+      showToast(isAdFree ? '광고 제거 구독이 복원되었습니다!' : '복원할 활성 구독이 없습니다.');
+      if (isAdFree) setShowProModal(false);
+    } finally {
+      setBillingBusy(false);
     }
   };
 
@@ -575,9 +633,26 @@ export default function App() {
                 Word · Excel · PowerPoint 편집 & PDF 뷰어
               </p>
             </div>
-            <span className="rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-semibold backdrop-blur-xs">
-              100% 오프라인
-            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  await refreshBilling();
+                  setShowProModal(true);
+                }}
+                className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold shadow-xs transition active:scale-95 ${
+                  billingStatus.isAdFree
+                    ? 'bg-emerald-400/25 text-emerald-100 ring-1 ring-emerald-300/50'
+                    : 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                }`}
+              >
+                <Crown className="h-3.5 w-3.5" />
+                <span>{billingStatus.isAdFree ? 'PRO 적용중' : '광고 없애기'}</span>
+              </button>
+              <span className="rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-semibold backdrop-blur-xs">
+                100% 오프라인
+              </span>
+            </div>
           </div>
 
           {/* Primary Open File CTA */}
@@ -722,6 +797,93 @@ export default function App() {
           </section>
         </div>
       </main>
+
+      {showProModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-100 text-amber-600">
+                  <Crown className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900">광고 없애기 (Allpick PRO)</h3>
+                  <p className="text-[11px] text-slate-500">배너 · 사용 전/후 전면 광고 완전 제거</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowProModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {billingStatus.isAdFree ? (
+              <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-center">
+                <p className="text-sm font-bold text-emerald-700">✅ 광고 제거 구독이 적용 중입니다</p>
+                <p className="mt-1 text-xs text-emerald-600">모든 광고 없이 쾌적하게 이용하실 수 있습니다.</p>
+              </div>
+            ) : (
+              <div className="mt-4 space-y-2.5">
+                <button
+                  type="button"
+                  disabled={billingBusy}
+                  onClick={() => handleSubscribe('yearly')}
+                  className="relative flex w-full items-center justify-between rounded-2xl border-2 border-blue-600 bg-blue-50/70 p-3.5 text-left transition hover:bg-blue-50 disabled:opacity-60"
+                >
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-sm font-extrabold text-slate-900">1년 구독</span>
+                      <span className="rounded-full bg-blue-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                        50% 할인 · BEST
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-600">월 ₩2,500 수준 · 언제든 해지 가능</p>
+                  </div>
+                  <span className="shrink-0 text-sm font-extrabold text-blue-700">
+                    {billingStatus.yearlyPrice}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={billingBusy}
+                  onClick={() => handleSubscribe('monthly')}
+                  className="flex w-full items-center justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  <div>
+                    <span className="text-sm font-bold text-slate-900">월간 구독</span>
+                    <p className="mt-0.5 text-[11px] text-slate-500">매월 자동 갱신 · 언제든 해지 가능</p>
+                  </div>
+                  <span className="shrink-0 text-sm font-bold text-slate-800">
+                    {billingStatus.monthlyPrice}
+                  </span>
+                </button>
+              </div>
+            )}
+
+            <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                disabled={billingBusy}
+                onClick={handleRestorePurchases}
+                className="rounded-lg px-3 py-2 text-xs font-semibold text-blue-600 hover:bg-blue-50 disabled:opacity-50"
+              >
+                구독 복원
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowProModal(false)}
+                className="rounded-lg bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+              >
+                닫기
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div className="fixed right-4 bottom-5 left-4 z-50 mx-auto flex max-w-md items-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-xs font-medium text-white shadow-lg">

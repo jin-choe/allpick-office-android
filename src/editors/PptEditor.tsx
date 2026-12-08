@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Layers,
+  Maximize2,
   Minus,
   PaintBucket,
   Plus,
@@ -30,6 +31,7 @@ import {
   type PptTableElement,
   type PptTextElement,
 } from '../engines/pptxEngine';
+import { usePinchZoom } from '../hooks/usePinchZoom';
 import type { EditorHandle } from '../types/document';
 
 interface PptEditorProps {
@@ -39,6 +41,9 @@ interface PptEditorProps {
 
 const SLIDE_BG_SWATCHES = ['#FFFFFF', '#F8FAFC', '#EFF6FF', '#FEFCE8', '#0F172A', '#1E293B'];
 const TEXT_COLOR_SWATCHES = ['#0F172A', '#FFFFFF', '#1E40AF', '#DC2626', '#047857', '#D97706'];
+const MIN_ZOOM = 0.5;
+const MAX_ZOOM = 3.0;
+const PT_TO_PX = 96 / 72;
 
 export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEditor(
   { data, onDirtyChange },
@@ -49,12 +54,21 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
   const replaceImageInputRef = useRef<HTMLInputElement>(null);
   const slideStageRef = useRef<HTMLDivElement>(null);
   const viewportWrapRef = useRef<HTMLDivElement>(null);
+  const stageScrollRef = useRef<HTMLDivElement>(null);
 
   const [slides, setSlides] = useState<PptSlideModel[]>([]);
   const [aspectRatio, setAspectRatio] = useState(16 / 9);
   const [slideWidthPt, setSlideWidthPt] = useState(720);
   const [baseStageWidth, setBaseStageWidth] = useState(360);
   const [zoom, setZoom] = useState(1);
+
+  usePinchZoom(stageScrollRef, {
+    min: MIN_ZOOM,
+    max: MAX_ZOOM,
+    zoom,
+    setZoom,
+    step: 0.02,
+  });
 
   const [activeIdx, setActiveIdx] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -410,10 +424,13 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
     );
   }
 
-  // Exact proportional slide scale (px per PowerPoint pt) — eliminates all overlapping text!
-  const renderedWidth = Math.round(baseStageWidth * zoom);
-  const renderedHeight = Math.round(renderedWidth / aspectRatio);
-  const pxPerPt = renderedWidth / slideWidthPt;
+  // True 1:1 PowerPoint 96-DPI virtual canvas scaled cleanly via transform (zero font clamping, zero WebView font boosting!)
+  const slideWidthPx = Math.max(480, Math.round(slideWidthPt * PT_TO_PX));
+  const slideHeightPx = Math.max(270, Math.round(slideWidthPx / aspectRatio));
+  const fitScale = baseStageWidth / slideWidthPx;
+  const stageScale = fitScale * zoom;
+  const renderedWidth = Math.round(slideWidthPx * stageScale);
+  const renderedHeight = Math.round(slideHeightPx * stageScale);
 
   const renderElement = (el: PptElement, isInteractive: boolean, zIdx: number) => {
     const isSelected = isInteractive && el.id === selectedId;
@@ -442,7 +459,7 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
           }
           style={baseStyle}
           className={`${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
-            isSelected ? 'ring-2 ring-blue-500 ring-offset-1' : isInteractive ? 'hover:ring-1 hover:ring-blue-400/70' : ''
+            isSelected ? 'ring-4 ring-blue-500 ring-offset-2' : isInteractive ? 'hover:ring-2 hover:ring-blue-400/70' : ''
           }`}
         >
           <img
@@ -469,7 +486,7 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
           }
           style={baseStyle}
           className={`overflow-hidden ${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
-            isSelected ? 'ring-2 ring-emerald-500 ring-offset-1' : isInteractive ? 'hover:ring-1 hover:ring-emerald-400' : ''
+            isSelected ? 'ring-4 ring-emerald-500 ring-offset-2' : isInteractive ? 'hover:ring-2 hover:ring-emerald-400' : ''
           }`}
         >
           <table className="h-full w-full border-collapse table-fixed">
@@ -483,10 +500,10 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                         backgroundColor: cell.fillColor || 'rgba(255,255,255,0.85)',
                         color: cell.color,
                         fontWeight: cell.bold ? 700 : 400,
-                        fontSize: `${Math.max(5, cell.fontSizePt * pxPerPt)}px`,
-                        lineHeight: 1.15,
+                        fontSize: `${cell.fontSizePt * PT_TO_PX}px`,
+                        lineHeight: 1.18,
                       }}
-                      className="overflow-hidden border border-slate-300/80 px-1 py-0.5 align-middle break-words"
+                      className="overflow-hidden border border-slate-300/80 px-2 py-1 align-middle break-words"
                     >
                       {cell.text}
                     </td>
@@ -499,15 +516,16 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
       );
     }
 
-    // Shape / Text box
+    // Shape / Text box rendered at exact 96-DPI PowerPoint proportions
     const radiusStyle =
       el.shapeGeom === 'ellipse'
         ? '9999px'
         : el.shapeGeom === 'roundRect'
-          ? `${Math.max(3, 6 * pxPerPt)}px`
+          ? '10px'
           : '0px';
     const justifyContent =
       el.vAlign === 'middle' ? 'center' : el.vAlign === 'bottom' ? 'flex-end' : 'flex-start';
+    const pad = el.paddingPt ?? { t: 3.6, r: 7.2, b: 3.6, l: 7.2 };
 
     return (
       <div
@@ -523,32 +541,33 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
         style={{
           ...baseStyle,
           backgroundColor: el.fillColor || 'transparent',
-          border: el.borderColor ? `1px solid ${el.borderColor}` : undefined,
+          border: el.borderColor ? `1.5px solid ${el.borderColor}` : undefined,
           borderRadius: radiusStyle,
           display: 'flex',
           flexDirection: 'column',
           justifyContent,
-          padding: `${Math.max(1, 2.5 * pxPerPt)}px ${Math.max(2, 4 * pxPerPt)}px`,
+          padding: `${pad.t * PT_TO_PX}px ${pad.r * PT_TO_PX}px ${pad.b * PT_TO_PX}px ${pad.l * PT_TO_PX}px`,
           overflow: 'hidden',
           boxSizing: 'border-box',
         }}
         className={`${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
           isSelected
-            ? 'ring-2 ring-orange-500 ring-offset-1'
+            ? 'ring-4 ring-orange-500 ring-offset-2'
             : isInteractive && el.hasText
-              ? 'hover:ring-1 hover:ring-orange-400/70'
+              ? 'hover:ring-2 hover:ring-orange-400/70'
               : ''
         }`}
       >
         {el.hasText &&
           el.paragraphs.map((p, pIdx) => {
-            const fontPx = Math.max(5, p.fontSizePt * pxPerPt);
+            const paraFontPx = p.fontSizePt * PT_TO_PX;
+            const hasRuns = p.runs && p.runs.length > 0;
             return (
               <div
                 key={pIdx}
                 style={{
-                  fontSize: `${fontPx}px`,
-                  lineHeight: 1.2,
+                  fontSize: `${paraFontPx}px`,
+                  lineHeight: p.lineHeight ?? 1.18,
                   color: p.color,
                   fontWeight: p.bold ? 700 : 400,
                   fontStyle: p.italic ? 'italic' : 'normal',
@@ -558,7 +577,22 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                   whiteSpace: 'pre-wrap',
                 }}
               >
-                {p.bullet ? `• ${p.text}` : p.text || '\u00A0'}
+                {p.bullet ? '• ' : ''}
+                {hasRuns
+                  ? p.runs!.map((r, rIdx) => (
+                      <span
+                        key={rIdx}
+                        style={{
+                          fontSize: `${r.fontSizePt * PT_TO_PX}px`,
+                          fontWeight: r.bold ? 700 : 400,
+                          fontStyle: r.italic ? 'italic' : 'normal',
+                          color: r.color,
+                        }}
+                      >
+                        {r.text}
+                      </span>
+                    ))
+                  : p.text || '\u00A0'}
               </div>
             );
           })}
@@ -592,18 +626,18 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
       {/* Top Slide Action + Zoom Toolbar */}
       <div className="border-b border-slate-200 bg-white px-2 py-1.5 shadow-2xs">
         <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto text-xs">
-          {/* Zoom controls */}
+          {/* Zoom controls (50% ~ 300% + Fit + Pinch) */}
           <button
             type="button"
-            title="축소"
-            onClick={() => setZoom((z) => Math.max(1, Math.round((z - 0.25) * 100) / 100))}
+            title="축소 (최소 50%)"
+            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - 0.25) * 100) / 100))}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
           >
             <ZoomOut className="h-4 w-4" />
           </button>
           <button
             type="button"
-            title="화면 맞춤"
+            title="화면 맞춤 (100%)"
             onClick={() => setZoom(1)}
             className="h-8 shrink-0 rounded-lg bg-slate-100 px-2 font-bold text-slate-700"
           >
@@ -611,11 +645,19 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
           </button>
           <button
             type="button"
-            title="확대"
-            onClick={() => setZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100))}
+            title="확대 (최대 300%)"
+            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + 0.25) * 100) / 100))}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
           >
             <ZoomIn className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            title="화면 맞춤"
+            onClick={() => setZoom(1)}
+            className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-orange-50 px-2 font-semibold text-orange-700 hover:bg-orange-100"
+          >
+            <Maximize2 className="h-3.5 w-3.5" /> 맞춤
           </button>
 
           <div className="mx-0.5 h-5 w-px shrink-0 bg-slate-200" />
@@ -745,28 +787,45 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
 
       {/* Main Scrollable Slide Stage + Selected Element Inspector */}
       <div ref={viewportWrapRef} className="flex-1 overflow-y-auto px-2 py-3 sm:px-5">
-        {/* Scrollable Zoom Container */}
-        <div className="mx-auto max-w-[860px] overflow-x-auto pb-2">
+        {/* 2D Scrollable Pinch-to-Zoom Slide Container */}
+        <div
+          ref={stageScrollRef}
+          className="mx-auto max-h-[62vh] max-w-[860px] overflow-auto rounded-lg pb-1"
+        >
+          {/* Exact-sized sizer wrapper prevents dead whitespace when zooming */}
           <div
-            ref={slideStageRef}
-            onClick={() => setSelectedId(null)}
             style={{
               width: `${renderedWidth}px`,
               height: `${renderedHeight}px`,
-              backgroundColor: activeSlide.background,
-              backgroundImage: activeSlide.backgroundImage
-                ? `url("${activeSlide.backgroundImage}")`
-                : undefined,
-              backgroundSize: 'cover',
-              backgroundPosition: 'center',
             }}
             className="relative mx-auto overflow-hidden rounded-lg border border-slate-300 shadow-md"
           >
-            {/* 1. Master / Layout decorative background layer */}
-            {activeSlide.masterElements.map((mEl, i) => renderElement(mEl, false, i + 1))}
+            {/* 1:1 96-DPI virtual PowerPoint stage scaled smoothly by stageScale */}
+            <div
+              ref={slideStageRef}
+              onClick={() => setSelectedId(null)}
+              style={{
+                width: `${slideWidthPx}px`,
+                height: `${slideHeightPx}px`,
+                transform: `scale(${stageScale})`,
+                transformOrigin: 'top left',
+                backgroundColor: activeSlide.background,
+                backgroundImage: activeSlide.backgroundImage
+                  ? `url("${activeSlide.backgroundImage}")`
+                  : undefined,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center',
+                WebkitTextSizeAdjust: 'none',
+                textSizeAdjust: 'none',
+              }}
+              className="relative overflow-hidden"
+            >
+              {/* 1. Master / Layout decorative background layer */}
+              {activeSlide.masterElements.map((mEl, i) => renderElement(mEl, false, i + 1))}
 
-            {/* 2. Editable slide elements in exact XML Z-order */}
-            {activeSlide.elements.map((el, i) => renderElement(el, true, 100 + i))}
+              {/* 2. Editable slide elements in exact XML Z-order */}
+              {activeSlide.elements.map((el, i) => renderElement(el, true, 100 + i))}
+            </div>
 
             <div className="pointer-events-none absolute right-2 bottom-1.5 z-[600] rounded bg-black/50 px-1.5 py-0.5 text-[10px] font-semibold text-white">
               {activeIdx + 1} / {slides.length}

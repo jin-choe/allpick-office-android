@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { EditorContent, useEditor } from '@tiptap/react';
+import { EditorContent, Extension, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Underline from '@tiptap/extension-underline';
 import TextAlign from '@tiptap/extension-text-align';
@@ -23,6 +23,7 @@ import {
   Italic,
   List,
   ListOrdered,
+  Maximize2,
   Plus,
   Redo2,
   Strikethrough,
@@ -30,8 +31,11 @@ import {
   Trash2,
   Underline as UnderlineIcon,
   Undo2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { docxBytesToHtml, tiptapJsonToDocxBytes } from '../engines/docxEngine';
+import { usePinchZoom } from '../hooks/usePinchZoom';
 import type { EditorHandle } from '../types/document';
 
 interface WordEditorProps {
@@ -40,6 +44,60 @@ interface WordEditorProps {
 }
 
 const TEXT_COLORS = ['#0f172a', '#1d4ed8', '#dc2626', '#047857', '#d97706', '#64748b'];
+const FONT_SIZE_OPTIONS = ['8pt', '9pt', '10pt', '11pt', '12pt', '14pt', '16pt', '18pt', '20pt', '24pt', '28pt', '36pt'];
+const BASE_PAGE_WIDTH = 600; // Balanced logical A4 printable page width for crisp mobile readability + compact tables
+const MIN_ZOOM = 0.35;
+const MAX_ZOOM = 2.5;
+
+/** Preserves and edits inline `font-size` (in pt/px) on TipTap textStyle marks */
+const FontSizeExtension = Extension.create({
+  name: 'fontSize',
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['textStyle'],
+        attributes: {
+          fontSize: {
+            default: null,
+            parseHTML: (element) => element.style.fontSize || null,
+            renderHTML: (attributes) => {
+              if (!attributes.fontSize) return {};
+              return { style: `font-size: ${attributes.fontSize}` };
+            },
+          },
+        },
+      },
+    ];
+  },
+});
+
+const StyledTableCell = TableCell.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      backgroundColor: {
+        default: null,
+        parseHTML: (el) => el.style.backgroundColor || null,
+        renderHTML: (attrs) =>
+          attrs.backgroundColor ? { style: `background-color: ${attrs.backgroundColor}` } : {},
+      },
+    };
+  },
+});
+
+const StyledTableHeader = TableHeader.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      backgroundColor: {
+        default: null,
+        parseHTML: (el) => el.style.backgroundColor || null,
+        renderHTML: (attrs) =>
+          attrs.backgroundColor ? { style: `background-color: ${attrs.backgroundColor}` } : {},
+      },
+    };
+  },
+});
 
 export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function WordEditor(
   { data, onDirtyChange },
@@ -48,21 +106,48 @@ export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function Wor
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showColorPicker, setShowColorPicker] = useState(false);
+  const [fitScale, setFitScale] = useState(1);
+  const [zoom, setZoom] = useState(1);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const scrollWrapRef = useRef<HTMLDivElement>(null);
   const isInitialLoad = useRef(true);
+
+  usePinchZoom(scrollWrapRef, {
+    min: MIN_ZOOM,
+    max: MAX_ZOOM,
+    zoom,
+    setZoom,
+    step: 0.02,
+  });
+
+  // Measure viewport to compute authentic A4 fit-to-width scale (prevents narrow mobile tables from collapsing)
+  useEffect(() => {
+    const el = scrollWrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const avail = Math.max(240, el.clientWidth - 20);
+      const fit = Math.min(1, Math.round((avail / BASE_PAGE_WIDTH) * 1000) / 1000);
+      setFitScale(fit);
+    };
+    measure();
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
 
   const editor = useEditor({
     extensions: [
       StarterKit,
       Underline,
       TextStyle,
+      FontSizeExtension,
       Color,
       Highlight.configure({ multicolor: false }),
       TextAlign.configure({ types: ['heading', 'paragraph'] }),
       Table.configure({ resizable: false }),
       TableRow,
-      TableHeader,
-      TableCell,
+      StyledTableHeader,
+      StyledTableCell,
       Image.configure({ allowBase64: true }),
     ],
     content: '',
@@ -84,6 +169,7 @@ export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function Wor
         const { html } = await docxBytesToHtml(data);
         if (!cancelled) {
           editor.commands.setContent(html, false);
+          setZoom(1);
           onDirtyChange(false);
           setTimeout(() => {
             isInitialLoad.current = false;
@@ -128,6 +214,13 @@ export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function Wor
     e.target.value = '';
   };
 
+  const currentFontSize = (editor?.getAttributes('textStyle')?.fontSize as string | undefined) || '11pt';
+
+  const applyFontSize = (sizeStr: string) => {
+    if (!editor) return;
+    editor.chain().focus().setMark('textStyle', { fontSize: sizeStr }).run();
+  };
+
   if (error) {
     return (
       <div className="p-6 text-center text-rose-600">
@@ -152,7 +245,7 @@ export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function Wor
       type="button"
       title={title}
       onClick={onClick}
-      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
+      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
         active
           ? 'bg-blue-600 text-white shadow-xs'
           : 'text-slate-700 hover:bg-slate-100 active:bg-slate-200'
@@ -163,12 +256,62 @@ export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function Wor
   );
 
   const inTable = editor?.isActive('table') ?? false;
+  const effectiveZoom = Math.round(fitScale * zoom * 1000) / 1000;
 
   return (
     <div className="flex h-full flex-col bg-slate-100">
-      {/* Mobile-friendly horizontal formatting toolbar */}
+      {/* Mobile-friendly horizontal formatting + zoom + font size toolbar */}
       <div className="border-b border-slate-200 bg-white px-2 py-1.5 shadow-2xs">
         <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
+          {/* Zoom Controls (35% ~ 250% + Fit Page) */}
+          <ToolBtn
+            title="축소"
+            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - 0.15) * 100) / 100))}
+          >
+            <ZoomOut className="h-4 w-4" />
+          </ToolBtn>
+          <button
+            type="button"
+            title="화면 맞춤 (100%)"
+            onClick={() => setZoom(1)}
+            className="h-7 shrink-0 rounded-md bg-slate-100 px-2 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <ToolBtn
+            title="확대"
+            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + 0.15) * 100) / 100))}
+          >
+            <ZoomIn className="h-4 w-4" />
+          </ToolBtn>
+          <button
+            type="button"
+            title="화면 폭 맞춤"
+            onClick={() => setZoom(1)}
+            className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-blue-50 px-2 text-[11px] font-semibold text-blue-700 hover:bg-blue-100"
+          >
+            <Maximize2 className="h-3 w-3" /> 맞춤
+          </button>
+
+          <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
+
+          {/* Font Size selector */}
+          <select
+            aria-label="글자 크기"
+            title="글자 크기"
+            value={FONT_SIZE_OPTIONS.includes(currentFontSize) ? currentFontSize : '11pt'}
+            onChange={(e) => applyFontSize(e.target.value)}
+            className="h-7 shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 text-[11px] font-semibold text-slate-700 outline-none focus:border-blue-500"
+          >
+            {FONT_SIZE_OPTIONS.map((sz) => (
+              <option key={sz} value={sz}>
+                {sz}
+              </option>
+            ))}
+          </select>
+
+          <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
+
           <ToolBtn title="실행 취소" onClick={() => editor?.chain().focus().undo().run()}>
             <Undo2 className="h-4 w-4" />
           </ToolBtn>
@@ -234,7 +377,7 @@ export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function Wor
             type="button"
             title="글자 색상"
             onClick={() => setShowColorPicker((v) => !v)}
-            className="flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+            className="flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
           >
             <span className="underline decoration-blue-600 decoration-2">A</span>
           </button>
@@ -362,9 +505,18 @@ export const WordEditor = forwardRef<EditorHandle, WordEditorProps>(function Wor
         )}
       </div>
 
-      {/* Document Page Canvas */}
-      <div className="flex-1 overflow-y-auto px-3 py-4 sm:px-6">
-        <div className="mx-auto min-h-[72vh] max-w-3xl rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-10">
+      {/* 2D Scrollable A4 Document Canvas with Pinch-to-Zoom & Authentic Proportions */}
+      <div
+        ref={scrollWrapRef}
+        className="flex-1 overflow-auto bg-slate-200/70 p-2.5 sm:p-5"
+      >
+        <div
+          style={{
+            width: `${BASE_PAGE_WIDTH}px`,
+            zoom: effectiveZoom,
+          }}
+          className="mx-auto min-h-[820px] rounded-xl border border-slate-300 bg-white px-6 py-6 shadow-sm"
+        >
           {loading ? (
             <div className="py-16 text-center text-sm text-slate-500">Word 문서 불러오는 중...</div>
           ) : (

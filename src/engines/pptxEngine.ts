@@ -1,12 +1,22 @@
 import JSZip from 'jszip';
 
+export interface PptRun {
+  text: string;
+  fontSizePt: number;
+  bold: boolean;
+  italic: boolean;
+  color: string;
+}
+
 export interface PptParagraph {
   text: string;
+  runs?: PptRun[];
   align: 'left' | 'center' | 'right';
   fontSizePt: number;
   bold: boolean;
   italic: boolean;
   color: string;
+  lineHeight?: number;
   bullet?: boolean;
 }
 
@@ -27,6 +37,7 @@ export interface PptTextElement {
   color: string; // #RRGGBB
   align: 'left' | 'center' | 'right';
   vAlign: 'top' | 'middle' | 'bottom';
+  paddingPt?: { t: number; r: number; b: number; l: number };
   fillColor?: string; // #RRGGBB or rgba
   borderColor?: string;
   shapeGeom: 'rect' | 'roundRect' | 'ellipse';
@@ -115,8 +126,25 @@ interface Transform2D {
   scaleY: number;
 }
 
+interface LevelStyle {
+  fontSizePt?: number;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string;
+  align?: 'left' | 'center' | 'right';
+}
+
+type LevelStyleMap = Record<number, LevelStyle>;
+
+interface MasterTxStyles {
+  title: LevelStyleMap;
+  body: LevelStyleMap;
+  other: LevelStyleMap;
+}
+
 interface PlaceholderDefault {
   box?: BoxEmu;
+  levelStyles?: LevelStyleMap;
   fontSizePt?: number;
   bold?: boolean;
   color?: string;
@@ -409,6 +437,78 @@ function parseThemeColors(themeDoc: Document | null): Record<string, string> {
   return defaults;
 }
 
+function extractLevelStyleFromPPr(
+  pPr: Element | undefined,
+  themeColors: Record<string, string>,
+): LevelStyle {
+  const style: LevelStyle = {};
+  if (!pPr) return style;
+  const algn = pPr.getAttribute('algn');
+  if (algn) style.align = mapAlignFromPpt(algn);
+  const defRPr = getDirectChildByLocalName(pPr, 'defRPr');
+  if (defRPr) {
+    const sz = Number(defRPr.getAttribute('sz') ?? 0);
+    if (sz > 0) style.fontSizePt = Math.round((sz / 100) * 10) / 10;
+    const b = defRPr.getAttribute('b');
+    if (b === '1' || b === 'true') style.bold = true;
+    else if (b === '0' || b === 'false') style.bold = false;
+    const it = defRPr.getAttribute('i');
+    if (it === '1' || it === 'true') style.italic = true;
+    else if (it === '0' || it === 'false') style.italic = false;
+    const c = resolveColorFromContainer(defRPr, themeColors);
+    if (c) style.color = c;
+  }
+  return style;
+}
+
+function extractLevelStyleMap(
+  container: Element | undefined,
+  themeColors: Record<string, string>,
+): LevelStyleMap {
+  const map: LevelStyleMap = {};
+  if (!container) return map;
+  const defPPr = getDirectChildByLocalName(container, 'defPPr');
+  if (defPPr) {
+    map[-1] = extractLevelStyleFromPPr(defPPr, themeColors);
+  }
+  for (let lvl = 1; lvl <= 9; lvl++) {
+    const el = getDirectChildByLocalName(container, `lvl${lvl}pPr`);
+    if (el) {
+      map[lvl - 1] = extractLevelStyleFromPPr(el, themeColors);
+    }
+  }
+  return map;
+}
+
+function parseMasterTxStyles(
+  masterDoc: Document | null,
+  themeColors: Record<string, string>,
+): MasterTxStyles {
+  if (!masterDoc) return { title: {}, body: {}, other: {} };
+  const txStyles = getElementsByLocalName(masterDoc, 'txStyles')[0];
+  if (!txStyles) return { title: {}, body: {}, other: {} };
+  return {
+    title: extractLevelStyleMap(getDirectChildByLocalName(txStyles, 'titleStyle'), themeColors),
+    body: extractLevelStyleMap(getDirectChildByLocalName(txStyles, 'bodyStyle'), themeColors),
+    other: extractLevelStyleMap(getDirectChildByLocalName(txStyles, 'otherStyle'), themeColors),
+  };
+}
+
+function applyLevelStyle(target: Required<LevelStyle>, src?: LevelStyle) {
+  if (!src) return;
+  if (src.fontSizePt !== undefined) target.fontSizePt = src.fontSizePt;
+  if (src.bold !== undefined) target.bold = src.bold;
+  if (src.italic !== undefined) target.italic = src.italic;
+  if (src.color !== undefined) target.color = src.color;
+  if (src.align !== undefined) target.align = src.align;
+}
+
+function applyLevelStyleMap(target: Required<LevelStyle>, map: LevelStyleMap | undefined, lvl: number) {
+  if (!map) return;
+  applyLevelStyle(target, map[-1]);
+  applyLevelStyle(target, map[lvl] ?? map[0]);
+}
+
 function extractPlaceholderMap(
   doc: Document | null,
   themeColors: Record<string, string>,
@@ -432,29 +532,35 @@ function extractPlaceholderMap(
         const box = extractBoxEmu(getDirectChildByLocalName(child, 'spPr'), tf) ?? undefined;
 
         const txBody = getDirectChildByLocalName(child, 'txBody');
-        let fontSizePt: number | undefined;
-        let bold: boolean | undefined;
-        let color: string | undefined;
-        let align: 'left' | 'center' | 'right' | undefined;
+        const lstStyle = txBody ? getDirectChildByLocalName(txBody, 'lstStyle') : undefined;
+        const levelStyles = extractLevelStyleMap(lstStyle, themeColors);
+
+        let fontSizePt = levelStyles[0]?.fontSizePt;
+        let bold = levelStyles[0]?.bold;
+        let color = levelStyles[0]?.color;
+        let align = levelStyles[0]?.align;
 
         if (txBody) {
-          const defRPr =
-            getElementsByLocalName(txBody, 'defRPr')[0] ||
-            getElementsByLocalName(txBody, 'rPr')[0];
-          if (defRPr) {
-            const sz = Number(defRPr.getAttribute('sz') ?? 0);
-            if (sz > 0) fontSizePt = Math.round(sz / 100);
-            if (defRPr.getAttribute('b') === '1') bold = true;
-            const c = resolveColorFromContainer(defRPr, themeColors);
-            if (c) color = c;
+          const firstP = getDirectChildByLocalName(txBody, 'p');
+          const firstPPr = firstP ? getDirectChildByLocalName(firstP, 'pPr') : undefined;
+          const firstRPr = firstP ? getElementsByLocalName(firstP, 'rPr')[0] : undefined;
+          const fallbackPr =
+            (firstPPr ? getDirectChildByLocalName(firstPPr, 'defRPr') : undefined) || firstRPr;
+          if (fallbackPr) {
+            const sz = Number(fallbackPr.getAttribute('sz') ?? 0);
+            if (!fontSizePt && sz > 0) fontSizePt = Math.round((sz / 100) * 10) / 10;
+            if (bold === undefined && fallbackPr.getAttribute('b') === '1') bold = true;
+            if (!color) {
+              const c = resolveColorFromContainer(fallbackPr, themeColors);
+              if (c) color = c;
+            }
           }
-          const lvl1pPr = getElementsByLocalName(txBody, 'lvl1pPr')[0] || getElementsByLocalName(txBody, 'pPr')[0];
-          if (lvl1pPr?.getAttribute('algn')) {
-            align = mapAlignFromPpt(lvl1pPr.getAttribute('algn'));
+          if (!align && firstPPr?.getAttribute('algn')) {
+            align = mapAlignFromPpt(firstPPr.getAttribute('algn'));
           }
         }
 
-        const entry: PlaceholderDefault = { box, fontSizePt, bold, color, align };
+        const entry: PlaceholderDefault = { box, levelStyles, fontSizePt, bold, color, align };
         if (phIdx) map.set(`idx:${phIdx}`, entry);
         if (phType) map.set(`type:${phType}`, entry);
         if (phType && phIdx) map.set(`both:${phType}:${phIdx}`, entry);
@@ -533,9 +639,14 @@ export class PptxSession {
 
     const presXmlStr = await zip.file('ppt/presentation.xml')?.async('string');
     const presRels = await readRelsMap(zip, 'ppt/presentation.xml');
+    let presDefaultStyles: LevelStyleMap = {};
 
     if (presXmlStr) {
       const presDoc = parseXml(presXmlStr);
+      const defaultTextStyle = getElementsByLocalName(presDoc, 'defaultTextStyle')[0];
+      if (defaultTextStyle) {
+        presDefaultStyles = extractLevelStyleMap(defaultTextStyle, themeColors);
+      }
       const sldSz = getElementsByLocalName(presDoc, 'sldSz')[0];
       if (sldSz) {
         const cx = Number(sldSz.getAttribute('cx'));
@@ -596,6 +707,7 @@ export class PptxSession {
       slideIdx: number,
       layoutPhMap: Map<string, PlaceholderDefault>,
       masterPhMap: Map<string, PlaceholderDefault>,
+      masterTxStyles: MasterTxStyles,
       fromMaster: boolean,
     ): Promise<PptElement[]> => {
       const spTree = getElementsByLocalName(doc, 'spTree')[0];
@@ -603,17 +715,18 @@ export class PptxSession {
       const elements: PptElement[] = [];
       let seq = 0;
 
-      const lookupPlaceholder = (phType: string, phIdx: string): PlaceholderDefault | undefined => {
+      const lookupPlaceholder = (
+        map: Map<string, PlaceholderDefault>,
+        phType: string,
+        phIdx: string,
+      ): PlaceholderDefault | undefined => {
         const keys = [
           phType && phIdx ? `both:${phType}:${phIdx}` : '',
           phIdx ? `idx:${phIdx}` : '',
           phType ? `type:${phType}` : '',
         ].filter(Boolean);
         for (const k of keys) {
-          if (layoutPhMap.has(k)) return layoutPhMap.get(k);
-        }
-        for (const k of keys) {
-          if (masterPhMap.has(k)) return masterPhMap.get(k);
+          if (map.has(k)) return map.get(k);
         }
         return undefined;
       };
@@ -633,16 +746,25 @@ export class PptxSession {
 
             const phType = ph?.getAttribute('type') || '';
             const phIdx = ph?.getAttribute('idx') || '';
-            const phDefault = ph ? lookupPlaceholder(phType, phIdx) : undefined;
+            const layoutPh = ph ? lookupPlaceholder(layoutPhMap, phType, phIdx) : undefined;
+            const masterPh = ph ? lookupPlaceholder(masterPhMap, phType, phIdx) : undefined;
 
             const cNvPr = getElementsByLocalName(child, 'cNvPr')[0];
             const spId = cNvPr?.getAttribute('id') || `sp-${slideIdx}-${seq}`;
 
             const spPr = getDirectChildByLocalName(child, 'spPr');
-            let box = extractBoxEmu(spPr, tf) || phDefault?.box || null;
+            let box = extractBoxEmu(spPr, tf) || layoutPh?.box || masterPh?.box || null;
+
+            // Shape style (<p:style><a:fontRef> & <a:fillRef>)
+            const spStyle = getDirectChildByLocalName(child, 'style');
+            const fontRef = spStyle ? getDirectChildByLocalName(spStyle, 'fontRef') : undefined;
+            const fontRefColor = resolveColorFromContainer(fontRef, themeColors);
+            const fillRef = spStyle ? getDirectChildByLocalName(spStyle, 'fillRef') : undefined;
+            const fillRefIdx = Number(fillRef?.getAttribute('idx') ?? 0);
+            const fillRefColor = fillRefIdx > 0 ? resolveColorFromContainer(fillRef, themeColors) : undefined;
 
             // Shape fill, border, geometry
-            const fillColor = extractFillColor(spPr, themeColors);
+            const fillColor = extractFillColor(spPr, themeColors) ?? (spPr && getDirectChildByLocalName(spPr, 'noFill') ? undefined : fillRefColor);
             const ln = spPr ? getDirectChildByLocalName(spPr, 'ln') : undefined;
             const borderColor = ln && !getDirectChildByLocalName(ln, 'noFill')
               ? extractFillColor(ln, themeColors)
@@ -652,10 +774,11 @@ export class PptxSession {
             const shapeGeom: 'rect' | 'roundRect' | 'ellipse' =
               prst === 'ellipse' ? 'ellipse' : prst.toLowerCase().includes('round') ? 'roundRect' : 'rect';
 
-            // Parse text body
+            // Parse text body with full OOXML font-size inheritance + normAutofit scaling + per-run styling
             const txBody = getDirectChildByLocalName(child, 'txBody');
             const paragraphs: PptParagraph[] = [];
             let vAlign: 'top' | 'middle' | 'bottom' = 'top';
+            let paddingPt = { t: 3.6, r: 7.2, b: 3.6, l: 7.2 };
 
             if (txBody) {
               const bodyPr = getDirectChildByLocalName(txBody, 'bodyPr');
@@ -663,67 +786,146 @@ export class PptxSession {
               if (anchor === 'ctr') vAlign = 'middle';
               else if (anchor === 'b') vAlign = 'bottom';
 
-              const defaultSize =
-                phDefault?.fontSizePt ??
-                (phType === 'ctrTitle' || phType === 'title' ? 32 : phType === 'subTitle' ? 20 : 16);
-              const defaultColor = phDefault?.color ?? themeColors.tx1 ?? '#0F172A';
-              const defaultAlign = phDefault?.align ?? (phType === 'ctrTitle' ? 'center' : 'left');
-              const defaultBold = phDefault?.bold ?? (phType === 'ctrTitle' || phType === 'title');
+              if (bodyPr) {
+                const lIns = bodyPr.getAttribute('lIns');
+                const rIns = bodyPr.getAttribute('rIns');
+                const tIns = bodyPr.getAttribute('tIns');
+                const bIns = bodyPr.getAttribute('bIns');
+                paddingPt = {
+                  l: lIns !== null ? Math.max(0, Number(lIns) / 12700) : 7.2,
+                  r: rIns !== null ? Math.max(0, Number(rIns) / 12700) : 7.2,
+                  t: tIns !== null ? Math.max(0, Number(tIns) / 12700) : 3.6,
+                  b: bIns !== null ? Math.max(0, Number(bIns) / 12700) : 3.6,
+                };
+              }
+
+              // PowerPoint auto-shrink scale (<a:normAutofit fontScale="65000"/> -> 0.65)
+              const normAutofit = bodyPr ? getDirectChildByLocalName(bodyPr, 'normAutofit') : undefined;
+              const rawFontScale = Number(normAutofit?.getAttribute('fontScale') ?? 100000);
+              const fontScale =
+                Number.isFinite(rawFontScale) && rawFontScale > 0
+                  ? Math.max(0.25, Math.min(1.5, rawFontScale / 100000))
+                  : 1;
+
+              const shapeLstStyles = extractLevelStyleMap(
+                getDirectChildByLocalName(txBody, 'lstStyle'),
+                themeColors,
+              );
+
+              const masterBucket: LevelStyleMap =
+                phType === 'ctrTitle' || phType === 'title'
+                  ? masterTxStyles.title
+                  : ph
+                    ? masterTxStyles.body
+                    : masterTxStyles.other;
 
               for (const p of getDirectChildrenByLocalName(txBody, 'p')) {
                 const pPr = getDirectChildByLocalName(p, 'pPr');
-                const align = pPr?.getAttribute('algn')
-                  ? mapAlignFromPpt(pPr.getAttribute('algn'))
-                  : defaultAlign;
+                const lvl = Math.max(0, Math.min(8, Number(pPr?.getAttribute('lvl') ?? 0)));
+
+                // Full OOXML cascade: fallback -> presentation default -> master txStyles -> master ph -> layout ph -> shape lstStyle -> pPr
+                const resolved: Required<LevelStyle> = {
+                  fontSizePt:
+                    phType === 'ctrTitle' || phType === 'title'
+                      ? 40
+                      : phType === 'subTitle'
+                        ? 22
+                        : 18,
+                  bold: phType === 'ctrTitle' || phType === 'title',
+                  italic: false,
+                  color: fontRefColor ?? themeColors.tx1 ?? '#0F172A',
+                  align: phType === 'ctrTitle' ? 'center' : 'left',
+                };
+
+                applyLevelStyleMap(resolved, presDefaultStyles, lvl);
+                applyLevelStyleMap(resolved, masterBucket, lvl);
+                if (masterPh) {
+                  applyLevelStyle(resolved, masterPh);
+                  applyLevelStyleMap(resolved, masterPh.levelStyles, lvl);
+                }
+                if (layoutPh) {
+                  applyLevelStyle(resolved, layoutPh);
+                  applyLevelStyleMap(resolved, layoutPh.levelStyles, lvl);
+                }
+                applyLevelStyleMap(resolved, shapeLstStyles, lvl);
+                applyLevelStyle(resolved, extractLevelStyleFromPPr(pPr, themeColors));
+
+                // Line spacing
+                let lineHeight = 1.18;
+                const lnSpc = pPr ? getDirectChildByLocalName(pPr, 'lnSpc') : undefined;
+                const spcPct = lnSpc ? getDirectChildByLocalName(lnSpc, 'spcPct') : undefined;
+                if (spcPct?.getAttribute('val')) {
+                  const pct = Number(spcPct.getAttribute('val')) / 100000;
+                  if (Number.isFinite(pct) && pct > 0.5) {
+                    lineHeight = Math.max(0.95, Math.min(1.85, pct * 1.15));
+                  }
+                }
+
                 const hasBullet =
                   Boolean(pPr && (getDirectChildByLocalName(pPr, 'buChar') || getDirectChildByLocalName(pPr, 'buAutoNum'))) &&
                   !Boolean(pPr && getDirectChildByLocalName(pPr, 'buNone'));
 
-                const pDefRPr = pPr ? getDirectChildByLocalName(pPr, 'defRPr') : undefined;
-                let pSize = defaultSize;
-                let pBold = defaultBold;
-                let pItalic = false;
-                let pColor = defaultColor;
-
-                if (pDefRPr) {
-                  const sz = Number(pDefRPr.getAttribute('sz') ?? 0);
-                  if (sz > 0) pSize = Math.round(sz / 100);
-                  if (pDefRPr.getAttribute('b') === '1') pBold = true;
-                  if (pDefRPr.getAttribute('i') === '1') pItalic = true;
-                  const c = resolveColorFromContainer(pDefRPr, themeColors);
-                  if (c) pColor = c;
-                }
-
+                const runs: PptRun[] = [];
                 let lineText = '';
-                let capturedRunStyle = false;
+
                 for (const pChild of Array.from(p.children)) {
                   if (pChild.localName === 'r' || pChild.localName === 'fld') {
                     const rPr = getDirectChildByLocalName(pChild, 'rPr');
-                    if (rPr && !capturedRunStyle) {
+                    let rSize = resolved.fontSizePt;
+                    let rBold = resolved.bold;
+                    let rItalic = resolved.italic;
+                    let rColor = resolved.color;
+
+                    if (rPr) {
                       const sz = Number(rPr.getAttribute('sz') ?? 0);
-                      if (sz > 0) pSize = Math.round(sz / 100);
+                      if (sz > 0) rSize = sz / 100;
                       const bAttr = rPr.getAttribute('b');
-                      if (bAttr === '1' || bAttr === 'true') pBold = true;
-                      else if (bAttr === '0' || bAttr === 'false') pBold = false;
-                      if (rPr.getAttribute('i') === '1') pItalic = true;
+                      if (bAttr === '1' || bAttr === 'true') rBold = true;
+                      else if (bAttr === '0' || bAttr === 'false') rBold = false;
+                      const iAttr = rPr.getAttribute('i');
+                      if (iAttr === '1' || iAttr === 'true') rItalic = true;
+                      else if (iAttr === '0' || iAttr === 'false') rItalic = false;
                       const c = resolveColorFromContainer(rPr, themeColors);
-                      if (c) pColor = c;
-                      capturedRunStyle = true;
+                      if (c) rColor = c;
                     }
+
+                    const scaledSize = Math.round(rSize * fontScale * 10) / 10;
                     const tEl = getDirectChildByLocalName(pChild, 't');
-                    if (tEl) lineText += tEl.textContent ?? '';
+                    const runText = tEl?.textContent ?? '';
+                    lineText += runText;
+                    if (runText.length > 0) {
+                      runs.push({
+                        text: runText,
+                        fontSizePt: scaledSize,
+                        bold: rBold,
+                        italic: rItalic,
+                        color: rColor,
+                      });
+                    }
                   } else if (pChild.localName === 'br') {
                     lineText += '\n';
+                    runs.push({
+                      text: '\n',
+                      fontSizePt: Math.round(resolved.fontSizePt * fontScale * 10) / 10,
+                      bold: resolved.bold,
+                      italic: resolved.italic,
+                      color: resolved.color,
+                    });
                   }
                 }
 
+                const primaryRun = runs.find((r) => r.text.trim().length > 0) || runs[0];
+                const fallbackScaledPt = Math.round(resolved.fontSizePt * fontScale * 10) / 10;
+
                 paragraphs.push({
                   text: lineText,
-                  align,
-                  fontSizePt: pSize,
-                  bold: pBold,
-                  italic: pItalic,
-                  color: pColor,
+                  runs,
+                  align: resolved.align,
+                  fontSizePt: primaryRun?.fontSizePt ?? fallbackScaledPt,
+                  bold: primaryRun?.bold ?? resolved.bold,
+                  italic: primaryRun?.italic ?? resolved.italic,
+                  color: primaryRun?.color ?? resolved.color,
+                  lineHeight,
                   bullet: hasBullet && lineText.trim().length > 0,
                 });
               }
@@ -762,11 +964,12 @@ export class PptxSession {
               w: Math.max(1, (box.cx / slideWidthEmu) * 100),
               h: Math.max(1, (box.cy / slideHeightEmu) * 100),
               rotation: box.rot,
-              fontSize: firstNonEmpty?.fontSizePt ?? 16,
+              fontSize: Math.round(firstNonEmpty?.fontSizePt ?? 16),
               bold: firstNonEmpty?.bold ?? false,
               color: firstNonEmpty?.color ?? '#0F172A',
               align: firstNonEmpty?.align ?? 'left',
               vAlign,
+              paddingPt,
               fillColor,
               borderColor,
               shapeGeom,
@@ -886,6 +1089,7 @@ export class PptxSession {
 
       const layoutPhMap = extractPlaceholderMap(layoutDoc, themeColors);
       const masterPhMap = extractPlaceholderMap(masterDoc, themeColors);
+      const masterTxStyles = parseMasterTxStyles(masterDoc, themeColors);
 
       // Background fallback chain: slide -> layout -> master -> theme bg1 -> #FFFFFF
       const bgSlide = await extractBackground(slideDoc, slideRels);
@@ -900,10 +1104,10 @@ export class PptxSession {
 
       // Non-placeholder decorative elements from master & layout (logos, header bars, footer lines)
       const masterElems = masterDoc
-        ? await parseSpTreeElements(masterDoc, masterRels, idx, new Map(), new Map(), true)
+        ? await parseSpTreeElements(masterDoc, masterRels, idx, new Map(), new Map(), masterTxStyles, true)
         : [];
       const layoutElems = layoutDoc
-        ? await parseSpTreeElements(layoutDoc, layoutRels, idx, new Map(), new Map(), true)
+        ? await parseSpTreeElements(layoutDoc, layoutRels, idx, new Map(), new Map(), masterTxStyles, true)
         : [];
 
       // Actual editable slide elements in exact Z-order
@@ -913,6 +1117,7 @@ export class PptxSession {
         idx,
         layoutPhMap,
         masterPhMap,
+        masterTxStyles,
         false,
       );
 

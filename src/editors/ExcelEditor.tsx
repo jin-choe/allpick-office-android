@@ -1,14 +1,19 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignLeft,
   AlignRight,
   Bold,
+  ChevronDown,
+  ChevronUp,
   Eraser,
   Italic,
+  Maximize2,
   PaintBucket,
   Plus,
+  Search,
   Trash2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -20,6 +25,7 @@ import {
   type CellModel,
   type SheetSnapshot,
 } from '../engines/excelEngine';
+import { usePinchZoom } from '../hooks/usePinchZoom';
 import type { EditorHandle } from '../types/document';
 
 interface ExcelEditorProps {
@@ -27,14 +33,25 @@ interface ExcelEditorProps {
   onDirtyChange: (dirty: boolean) => void;
 }
 
+interface SearchMatch {
+  sheetIdx: number;
+  r: number;
+  c: number;
+}
+
 const FILL_COLORS = ['', '#fef9c3', '#dbeafe', '#dcfce7', '#fee2e2', '#e2e8f0'];
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 2.5;
+const DEFAULT_COL_W = 88;
+const BASE_ROW_NUM_W = 38;
 
 export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function ExcelEditor(
   { data, onDirtyChange },
   ref,
 ) {
   const sessionRef = useRef<ExcelSession | null>(null);
-  const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
+  const gridScrollRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [sheets, setSheets] = useState<SheetSnapshot[]>([]);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
@@ -43,8 +60,23 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
   const [formulaText, setFormulaText] = useState('');
   const [showBgPicker, setShowBgPicker] = useState(false);
   const [zoom, setZoom] = useState(1);
+
+  // Search state
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchAllSheets, setSearchAllSheets] = useState(true);
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  usePinchZoom(gridScrollRef, {
+    min: MIN_ZOOM,
+    max: MAX_ZOOM,
+    zoom,
+    setZoom,
+    step: 0.02,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -60,6 +92,9 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
           setSelected({ r: 1, c: 1 });
           const firstCell = loadedSheets[0]?.cells[cellKey(1, 1)];
           setFormulaText(firstCell?.raw ?? '');
+          setSearchQuery('');
+          setShowSearch(false);
+          setZoom(1);
           onDirtyChange(false);
         }
       } catch (err) {
@@ -79,6 +114,88 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
   const activeSheet = sheets[activeSheetIdx];
   const selectedKey = cellKey(selected.r, selected.c);
   const selectedCell: CellModel = activeSheet?.cells[selectedKey] ?? { raw: '', display: '' };
+
+  // Compute live search matches
+  const searchMatches = useMemo<SearchMatch[]>(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || sheets.length === 0) return [];
+    const results: SearchMatch[] = [];
+    const sheetIndices = searchAllSheets
+      ? sheets.map((_, idx) => idx)
+      : [activeSheetIdx];
+
+    for (const sIdx of sheetIndices) {
+      const sheet = sheets[sIdx];
+      if (!sheet) continue;
+      const entries = Object.entries(sheet.cells)
+        .map(([k, cell]) => {
+          const [rStr, cStr] = k.split(',');
+          return { r: Number(rStr), c: Number(cStr), cell };
+        })
+        .sort((a, b) => (a.r !== b.r ? a.r - b.r : a.c - b.c));
+
+      for (const { r, c, cell } of entries) {
+        const disp = (cell.display ?? '').toLowerCase();
+        const raw = (cell.raw ?? '').toLowerCase();
+        if (disp.includes(q) || raw.includes(q)) {
+          results.push({ sheetIdx: sIdx, r, c });
+        }
+      }
+    }
+    return results;
+  }, [searchQuery, searchAllSheets, sheets, activeSheetIdx]);
+
+  const activeSheetMatchSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of searchMatches) {
+      if (m.sheetIdx === activeSheetIdx) {
+        set.add(cellKey(m.r, m.c));
+      }
+    }
+    return set;
+  }, [searchMatches, activeSheetIdx]);
+
+  const scrollCellIntoView = (r: number, c: number) => {
+    requestAnimationFrame(() => {
+      const el = gridScrollRef.current?.querySelector(`[data-cell="${r},${c}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+      }
+    });
+  };
+
+  const jumpToMatch = (idx: number) => {
+    if (searchMatches.length === 0) return;
+    const normalized = ((idx % searchMatches.length) + searchMatches.length) % searchMatches.length;
+    setActiveMatchIdx(normalized);
+    const match = searchMatches[normalized];
+    if (match.sheetIdx !== activeSheetIdx) {
+      setActiveSheetIdx(match.sheetIdx);
+    }
+    setSelected({ r: match.r, c: match.c });
+    setEditingInline(false);
+    const cell = sheets[match.sheetIdx]?.cells[cellKey(match.r, match.c)];
+    setFormulaText(cell?.raw ?? '');
+    // Give React a frame when switching sheets before scrolling
+    setTimeout(() => scrollCellIntoView(match.r, match.c), match.sheetIdx !== activeSheetIdx ? 40 : 0);
+  };
+
+  // Auto-jump to first match when search query changes
+  useEffect(() => {
+    if (searchQuery.trim() && searchMatches.length > 0) {
+      setActiveMatchIdx(0);
+      const first = searchMatches[0];
+      if (first.sheetIdx !== activeSheetIdx) {
+        setActiveSheetIdx(first.sheetIdx);
+      }
+      setSelected({ r: first.r, c: first.c });
+      const cell = sheets[first.sheetIdx]?.cells[cellKey(first.r, first.c)];
+      setFormulaText(cell?.raw ?? '');
+      setTimeout(() => scrollCellIntoView(first.r, first.c), 30);
+    } else {
+      setActiveMatchIdx(0);
+    }
+  }, [searchQuery, searchAllSheets]);
 
   useImperativeHandle(
     ref,
@@ -156,8 +273,8 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
     const newSheet: SheetSnapshot = {
       id: `new-${Date.now()}`,
       name: newName,
-      rowCount: 30,
-      colCount: 12,
+      rowCount: 25,
+      colCount: 10,
       cells: {},
     };
     setSheets((prev) => [...prev, newSheet]);
@@ -175,37 +292,18 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
     onDirtyChange(true);
   };
 
-  // Pinch-to-zoom support on touch devices
-  const getTouchDistance = (touches: React.TouchList): number => {
-    const dx = touches[0].clientX - touches[1].clientX;
-    const dy = touches[0].clientY - touches[1].clientY;
-    return Math.hypot(dx, dy);
-  };
-
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (e.touches.length === 2) {
-      pinchStartRef.current = {
-        dist: getTouchDistance(e.touches),
-        zoom,
-      };
+  const handleFitWidth = () => {
+    const el = gridScrollRef.current;
+    if (!el || !activeSheet) return;
+    const availW = el.clientWidth;
+    if (availW <= 0) return;
+    let baseTotal = BASE_ROW_NUM_W;
+    for (let c = 1; c <= activeSheet.colCount; c++) {
+      baseTotal += activeSheet.colWidths?.[c] ?? DEFAULT_COL_W;
     }
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (e.touches.length === 2 && pinchStartRef.current) {
-      const dist = getTouchDistance(e.touches);
-      if (pinchStartRef.current.dist > 10) {
-        const scale = dist / pinchStartRef.current.dist;
-        const nextZoom = Math.max(0.6, Math.min(2.2, Math.round(pinchStartRef.current.zoom * scale * 20) / 20));
-        setZoom(nextZoom);
-      }
-    }
-  };
-
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (e.touches.length < 2) {
-      pinchStartRef.current = null;
-    }
+    const fit = Math.max(MIN_ZOOM, Math.min(1, Math.floor((availW / baseTotal) * 100) / 100));
+    setZoom(fit);
+    el.scrollLeft = 0;
   };
 
   if (loading) {
@@ -222,23 +320,36 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
   }
 
   const cellAddress = `${colIndexToLetter(selected.c)}${selected.r}`;
-  const colMinW = Math.round(92 * zoom);
-  const colMaxW = Math.round(180 * zoom);
-  const rowH = Math.round(32 * zoom);
-  const headerH = Math.round(28 * zoom);
-  const rowNumW = Math.round(40 * zoom);
-  const fontPx = Math.max(9, Math.round(12 * zoom));
+  const rowNumW = Math.max(20, Math.round(BASE_ROW_NUM_W * zoom));
+  const rowH = Math.max(15, Math.round(30 * zoom));
+  const headerH = Math.max(15, Math.round(26 * zoom));
+  const fontPx = Math.max(6, Math.round(12 * zoom * 10) / 10);
+  const cellPadX = Math.max(2, Math.round(6 * zoom));
+
+  // Exact per-column widths (eliminates right-side whitespace at max horizontal scroll)
+  const colPixelWidths: number[] = [];
+  let totalTableWidth = rowNumW;
+  for (let c = 1; c <= activeSheet.colCount; c++) {
+    const baseW = activeSheet.colWidths?.[c] ?? DEFAULT_COL_W;
+    const scaled = Math.max(22, Math.round(baseW * zoom));
+    colPixelWidths.push(scaled);
+    totalTableWidth += scaled;
+  }
+
+  const currentMatch = searchMatches[activeMatchIdx];
 
   return (
     <div className="flex h-full flex-col bg-slate-100">
-      {/* Style + Zoom Toolbar */}
+      {/* Style + Zoom + Search Toolbar */}
       <div className="border-b border-slate-200 bg-white px-2 py-1.5">
         <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
-          {/* Zoom Controls */}
+          {/* Zoom Controls (25% ~ 250% + Fit Width) */}
           <button
             type="button"
-            title="축소"
-            onClick={() => setZoom((z) => Math.max(0.6, Math.round((z - 0.15) * 100) / 100))}
+            title="축소 (최소 25%)"
+            onClick={() =>
+              setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - (z <= 0.5 ? 0.05 : 0.15)) * 100) / 100))
+            }
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
           >
             <ZoomOut className="h-4 w-4" />
@@ -253,11 +364,43 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
           </button>
           <button
             type="button"
-            title="확대"
-            onClick={() => setZoom((z) => Math.min(2.2, Math.round((z + 0.15) * 100) / 100))}
+            title="확대 (최대 250%)"
+            onClick={() =>
+              setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + (z < 0.5 ? 0.05 : 0.15)) * 100) / 100))
+            }
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
           >
             <ZoomIn className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            title="화면 폭 맞춤"
+            onClick={handleFitWidth}
+            className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
+          >
+            <Maximize2 className="h-3 w-3" /> 맞춤
+          </button>
+
+          <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
+
+          {/* Search Toggle */}
+          <button
+            type="button"
+            title="시트 검색"
+            onClick={() => {
+              setShowSearch((prev) => {
+                const next = !prev;
+                if (next) setTimeout(() => searchInputRef.current?.focus(), 40);
+                return next;
+              });
+            }}
+            className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-semibold ${
+              showSearch
+                ? 'bg-emerald-600 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Search className="h-3.5 w-3.5" /> 검색
           </button>
 
           <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
@@ -353,6 +496,81 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
           </button>
         </div>
 
+        {/* Excel Search Bar */}
+        {showSearch && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-1.5">
+            <div className="relative flex flex-1 items-center min-w-[160px]">
+              <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    jumpToMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
+                  } else if (e.key === 'Escape') {
+                    setShowSearch(false);
+                  }
+                }}
+                placeholder="셀 내용 또는 수식 검색..."
+                className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-2 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setSearchAllSheets((v) => !v)}
+              className={`h-8 shrink-0 rounded-lg px-2 text-[11px] font-semibold ${
+                searchAllSheets
+                  ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {searchAllSheets ? '전체 시트' : '현재 시트'}
+            </button>
+
+            <span className="shrink-0 text-[11px] font-semibold text-slate-600 tabular-nums">
+              {searchQuery.trim()
+                ? searchMatches.length > 0
+                  ? `${activeMatchIdx + 1} / ${searchMatches.length}`
+                  : '0건'
+                : ''}
+            </span>
+
+            <button
+              type="button"
+              disabled={searchMatches.length === 0}
+              onClick={() => jumpToMatch(activeMatchIdx - 1)}
+              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
+              title="이전 결과"
+            >
+              <ChevronUp className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              disabled={searchMatches.length === 0}
+              onClick={() => jumpToMatch(activeMatchIdx + 1)}
+              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
+              title="다음 결과"
+            >
+              <ChevronDown className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSearch(false);
+                setSearchQuery('');
+              }}
+              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+              title="검색 닫기"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
         {showBgPicker && (
           <div className="mt-1.5 flex items-center gap-2 border-t border-slate-100 pt-1.5">
             <span className="text-xs text-slate-500">셀 배경:</span>
@@ -397,25 +615,39 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
         />
       </div>
 
-      {/* 2D Scrollable Grid with Pinch-to-Zoom */}
+      {/* 2D Scrollable Grid with exact fixed colgroup widths (zero right whitespace) */}
       <div
-        className="flex-1 overflow-auto bg-white"
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
+        ref={gridScrollRef}
+        className="flex-1 overflow-auto overscroll-x-none bg-slate-100"
       >
-        <table className="border-collapse" style={{ fontSize: `${fontPx}px` }}>
+        <table
+          className="table-fixed border-collapse bg-white"
+          style={{
+            width: `${totalTableWidth}px`,
+            minWidth: `${totalTableWidth}px`,
+            maxWidth: `${totalTableWidth}px`,
+            fontSize: `${fontPx}px`,
+            WebkitTextSizeAdjust: 'none',
+            textSizeAdjust: 'none',
+          }}
+        >
+          <colgroup>
+            <col style={{ width: `${rowNumW}px` }} />
+            {colPixelWidths.map((w, idx) => (
+              <col key={idx} style={{ width: `${w}px` }} />
+            ))}
+          </colgroup>
           <thead>
             <tr>
               <th
-                style={{ height: headerH, width: rowNumW, minWidth: rowNumW }}
+                style={{ height: headerH, width: rowNumW }}
                 className="sticky top-0 left-0 z-20 border border-slate-300 bg-slate-100 text-slate-400"
               />
               {Array.from({ length: activeSheet.colCount }, (_, i) => i + 1).map((c) => (
                 <th
                   key={c}
-                  style={{ height: headerH, minWidth: colMinW }}
-                  className={`sticky top-0 z-10 border border-slate-300 px-2 font-semibold ${
+                  style={{ height: headerH, paddingLeft: cellPadX, paddingRight: cellPadX }}
+                  className={`sticky top-0 z-10 overflow-hidden text-ellipsis whitespace-nowrap border border-slate-300 font-semibold ${
                     selected.c === c
                       ? 'bg-emerald-100 text-emerald-800'
                       : 'bg-slate-100 text-slate-600'
@@ -430,7 +662,7 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
             {Array.from({ length: activeSheet.rowCount }, (_, i) => i + 1).map((r) => (
               <tr key={r}>
                 <td
-                  style={{ height: rowH, width: rowNumW, minWidth: rowNumW }}
+                  style={{ height: rowH, width: rowNumW }}
                   className={`sticky left-0 z-10 border border-slate-300 text-center font-medium ${
                     selected.r === r
                       ? 'bg-emerald-100 text-emerald-800'
@@ -440,27 +672,52 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
                   {r}
                 </td>
                 {Array.from({ length: activeSheet.colCount }, (_, i) => i + 1).map((c) => {
+                  const k = cellKey(r, c);
                   const isSel = selected.r === r && selected.c === c;
-                  const cell = activeSheet.cells[cellKey(r, c)];
+                  const isMatch = activeSheetMatchSet.has(k);
+                  const isActiveMatch =
+                    currentMatch &&
+                    currentMatch.sheetIdx === activeSheetIdx &&
+                    currentMatch.r === r &&
+                    currentMatch.c === c;
+                  const cell = activeSheet.cells[k];
                   const textAlign =
                     cell?.align ??
-                    (cell?.display && !Number.isNaN(Number(cell.display)) ? 'right' : 'left');
+                    (cell?.display && !Number.isNaN(Number(cell.display.replace(/,/g, '')))
+                      ? 'right'
+                      : 'left');
+                  const cellFontPx = cell?.fontSize
+                    ? Math.max(5.5, Math.round(cell.fontSize * (96 / 72) * zoom * 10) / 10)
+                    : fontPx;
+                  const bgColor = isActiveMatch
+                    ? '#fde047'
+                    : isMatch
+                      ? '#fef9c3'
+                      : cell?.bg || undefined;
+
                   return (
                     <td
                       key={c}
+                      data-cell={k}
                       onClick={() => selectCell(r, c, false)}
                       onDoubleClick={() => selectCell(r, c, true)}
                       style={{
                         height: rowH,
-                        maxWidth: colMaxW,
-                        backgroundColor: cell?.bg || undefined,
+                        paddingLeft: cellPadX,
+                        paddingRight: cellPadX,
+                        backgroundColor: bgColor,
                         color: cell?.color || '#0f172a',
+                        fontSize: `${cellFontPx}px`,
                         fontWeight: cell?.bold ? 700 : 400,
                         fontStyle: cell?.italic ? 'italic' : 'normal',
                         textAlign,
                       }}
-                      className={`truncate border border-slate-200 px-2 ${
-                        isSel ? 'relative z-[5] ring-2 ring-inset ring-emerald-600' : ''
+                      className={`overflow-hidden text-ellipsis whitespace-nowrap border border-slate-200 ${
+                        isSel
+                          ? 'relative z-[5] ring-2 ring-inset ring-emerald-600'
+                          : isActiveMatch
+                            ? 'relative z-[4] ring-2 ring-inset ring-amber-500'
+                            : ''
                       }`}
                     >
                       {isSel && editingInline ? (
@@ -478,7 +735,7 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
                               selectCell(Math.min(activeSheet.rowCount, r + 1), c, false);
                             }
                           }}
-                          style={{ fontSize: `${fontPx}px` }}
+                          style={{ fontSize: `${cellFontPx}px` }}
                           className="h-full w-full bg-white text-slate-900 outline-none"
                         />
                       ) : (

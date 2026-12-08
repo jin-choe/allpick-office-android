@@ -5,6 +5,7 @@ export interface CellModel {
   display: string;
   bold?: boolean;
   italic?: boolean;
+  fontSize?: number;
   color?: string;
   bg?: string;
   align?: 'left' | 'center' | 'right';
@@ -15,6 +16,7 @@ export interface SheetSnapshot {
   name: string;
   rowCount: number;
   colCount: number;
+  colWidths?: Record<number, number>;
   cells: Record<string, CellModel>;
 }
 
@@ -273,9 +275,9 @@ export class ExcelSession {
 
   toSnapshots(): SheetSnapshot[] {
     return this.workbook.worksheets.map((ws) => {
-      const rowCount = Math.max(30, ws.rowCount + 8);
-      const colCount = Math.max(12, ws.columnCount + 4);
       const cells: Record<string, CellModel> = {};
+      let maxDataRow = 0;
+      let maxDataCol = 0;
 
       ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
         row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
@@ -283,30 +285,55 @@ export class ExcelSession {
           const fill = cell.fill;
           let bg: string | undefined;
           if (fill && fill.type === 'pattern' && fill.fgColor?.argb) {
-            bg = argbToCss(fill.fgColor.argb);
+            const parsedBg = argbToCss(fill.fgColor.argb);
+            if (parsedBg && parsedBg.toUpperCase() !== '#FFFFFF' && parsedBg.toUpperCase() !== '#000000') {
+              bg = parsedBg;
+            }
           }
           const color = cell.font?.color?.argb ? argbToCss(cell.font.color.argb) : undefined;
           const hAlign = cell.alignment?.horizontal;
           const align =
             hAlign === 'center' || hAlign === 'right' || hAlign === 'left' ? hAlign : undefined;
+          const fontSize = typeof cell.font?.size === 'number' && cell.font.size > 0 ? cell.font.size : undefined;
 
-          cells[cellKey(rowNumber, colNumber)] = {
-            raw,
-            display,
-            bold: cell.font?.bold,
-            italic: cell.font?.italic,
-            color,
-            bg,
-            align,
-          };
+          if (raw !== '' || bg) {
+            if (rowNumber > maxDataRow) maxDataRow = rowNumber;
+            if (colNumber > maxDataCol) maxDataCol = colNumber;
+          }
+
+          if (raw !== '' || bg || cell.font?.bold || cell.font?.italic) {
+            cells[cellKey(rowNumber, colNumber)] = {
+              raw,
+              display,
+              bold: cell.font?.bold,
+              italic: cell.font?.italic,
+              fontSize,
+              color,
+              bg,
+              align,
+            };
+          }
         });
       });
+
+      const rowCount = Math.max(25, maxDataRow + 5);
+      const colCount = Math.max(8, maxDataCol + 2);
+
+      // Extract real Excel column widths (in base 100% pixels)
+      const colWidths: Record<number, number> = {};
+      for (let c = 1; c <= colCount; c++) {
+        const w = ws.getColumn(c)?.width;
+        if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
+          colWidths[c] = Math.round(Math.max(44, Math.min(220, w * 7.5 + 12)));
+        }
+      }
 
       return {
         id: String(ws.id),
         name: ws.name,
         rowCount,
         colCount,
+        colWidths,
         cells: evaluateSheetFormulas(cells),
       };
     });

@@ -9,13 +9,13 @@ import {
   Eraser,
   Italic,
   Maximize2,
+  Minus,
   PaintBucket,
   Plus,
+  Replace,
   Search,
   Trash2,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import {
   cellKey,
@@ -61,9 +61,11 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
   const [showBgPicker, setShowBgPicker] = useState(false);
   const [zoom, setZoom] = useState(1);
 
-  // Search state
+  // Search & Replace state
   const [showSearch, setShowSearch] = useState(false);
+  const [showReplace, setShowReplace] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [replaceText, setReplaceText] = useState('');
   const [searchAllSheets, setSearchAllSheets] = useState(true);
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
 
@@ -254,6 +256,60 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
     onDirtyChange(true);
   };
 
+  const replaceCurrentMatch = () => {
+    const q = searchQuery.trim();
+    if (!q || searchMatches.length === 0) return;
+    const match = searchMatches[activeMatchIdx];
+    if (!match) return;
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'gi');
+    setSheets((prev) =>
+      prev.map((s, idx) => {
+        if (idx !== match.sheetIdx) return s;
+        const k = cellKey(match.r, match.c);
+        const existing = s.cells[k];
+        if (!existing) return s;
+        const nextRaw = existing.raw.replace(regex, replaceText);
+        const updatedCells = { ...s.cells, [k]: { ...existing, raw: nextRaw, display: nextRaw } };
+        return { ...s, cells: evaluateSheetFormulas(updatedCells) };
+      }),
+    );
+    if (match.sheetIdx === activeSheetIdx && selected.r === match.r && selected.c === match.c) {
+      const existing = sheets[match.sheetIdx]?.cells[cellKey(match.r, match.c)];
+      if (existing) setFormulaText(existing.raw.replace(regex, replaceText));
+    }
+    onDirtyChange(true);
+  };
+
+  const replaceAllMatches = () => {
+    const q = searchQuery.trim();
+    if (!q || searchMatches.length === 0) return;
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'gi');
+    const bySheet = new Map<number, SearchMatch[]>();
+    for (const m of searchMatches) {
+      const list = bySheet.get(m.sheetIdx) ?? [];
+      list.push(m);
+      bySheet.set(m.sheetIdx, list);
+    }
+    setSheets((prev) =>
+      prev.map((s, idx) => {
+        const list = bySheet.get(idx);
+        if (!list || list.length === 0) return s;
+        const updatedCells = { ...s.cells };
+        for (const m of list) {
+          const k = cellKey(m.r, m.c);
+          const existing = updatedCells[k];
+          if (!existing) continue;
+          const nextRaw = existing.raw.replace(regex, replaceText);
+          updatedCells[k] = { ...existing, raw: nextRaw, display: nextRaw };
+        }
+        return { ...s, cells: evaluateSheetFormulas(updatedCells) };
+      }),
+    );
+    onDirtyChange(true);
+  };
+
   const handleAddRow = () => {
     setSheets((prev) =>
       prev.map((s, idx) => (idx === activeSheetIdx ? { ...s, rowCount: s.rowCount + 10 } : s)),
@@ -340,53 +396,13 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
 
   return (
     <div className="flex h-full flex-col bg-slate-100">
-      {/* Style + Zoom + Search Toolbar */}
+      {/* Style + Pinned Search + Zoom Toolbar */}
       <div className="border-b border-slate-200 bg-white px-2 py-1.5">
-        <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
-          {/* Zoom Controls (25% ~ 250% + Fit Width) */}
+        <div className="flex items-center gap-1.5">
+          {/* Pinned Search Button (always visible, never scrolls away) */}
           <button
             type="button"
-            title="축소 (최소 25%)"
-            onClick={() =>
-              setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - (z <= 0.5 ? 0.05 : 0.15)) * 100) / 100))
-            }
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
-          >
-            <ZoomOut className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            title="기본 배율(100%)"
-            onClick={() => setZoom(1)}
-            className="h-7 shrink-0 rounded-md bg-slate-100 px-2 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            title="확대 (최대 250%)"
-            onClick={() =>
-              setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + (z < 0.5 ? 0.05 : 0.15)) * 100) / 100))
-            }
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
-          >
-            <ZoomIn className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            title="화면 폭 맞춤"
-            onClick={handleFitWidth}
-            className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
-          >
-            <Maximize2 className="h-3 w-3" /> 맞춤
-          </button>
-
-          <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
-
-          {/* Search Toggle */}
-          <button
-            type="button"
-            title="시트 검색"
+            title="단어·셀 검색"
             onClick={() => {
               setShowSearch((prev) => {
                 const next = !prev;
@@ -394,16 +410,57 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
                 return next;
               });
             }}
-            className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-semibold ${
+            className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-bold shadow-2xs transition ${
               showSearch
                 ? 'bg-emerald-600 text-white'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100'
             }`}
           >
             <Search className="h-3.5 w-3.5" /> 검색
           </button>
 
-          <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
+          <div className="h-5 w-px shrink-0 bg-slate-200" />
+
+          <div className="no-scrollbar flex flex-1 items-center gap-1 overflow-x-auto">
+            {/* Zoom Controls (25% ~ 250% + Fit Width) using clear - / + icons */}
+            <button
+              type="button"
+              title="축소 (최소 25%)"
+              onClick={() =>
+                setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - (z <= 0.5 ? 0.05 : 0.15)) * 100) / 100))
+              }
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="기본 배율(100%)"
+              onClick={() => setZoom(1)}
+              className="h-8 shrink-0 rounded-lg bg-slate-100 px-2 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              title="확대 (최대 250%)"
+              onClick={() =>
+                setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + (z < 0.5 ? 0.05 : 0.15)) * 100) / 100))
+              }
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="화면 폭 맞춤"
+              onClick={handleFitWidth}
+              className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-200"
+            >
+              <Maximize2 className="h-3 w-3" /> 맞춤
+            </button>
+
+            <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
 
           <button
             type="button"
@@ -487,87 +544,130 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
           >
             <Plus className="h-3.5 w-3.5" /> 행 +10
           </button>
-          <button
-            type="button"
-            onClick={handleAddCol}
-            className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-2 text-xs font-medium text-slate-700 hover:bg-slate-200"
-          >
-            <Plus className="h-3.5 w-3.5" /> 열 +5
-          </button>
+            <button
+              type="button"
+              onClick={handleAddCol}
+              className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-2 text-xs font-medium text-slate-700 hover:bg-slate-200"
+            >
+              <Plus className="h-3.5 w-3.5" /> 열 +5
+            </button>
+          </div>
         </div>
 
-        {/* Excel Search Bar */}
+        {/* Excel Search & Replace Bar */}
         {showSearch && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-1.5">
-            <div className="relative flex flex-1 items-center min-w-[160px]">
-              <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    jumpToMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
-                  } else if (e.key === 'Escape') {
-                    setShowSearch(false);
-                  }
+          <div className="mt-1.5 space-y-1.5 border-t border-slate-100 pt-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="relative flex min-w-[140px] flex-1 items-center">
+                <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      jumpToMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
+                    } else if (e.key === 'Escape') {
+                      setShowSearch(false);
+                    }
+                  }}
+                  placeholder="셀 내용 또는 수식 검색..."
+                  className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-2 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSearchAllSheets((v) => !v)}
+                className={`h-8 shrink-0 rounded-lg px-2 text-[11px] font-semibold ${
+                  searchAllSheets
+                    ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {searchAllSheets ? '전체 시트' : '현재 시트'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowReplace((v) => !v)}
+                title="찾아 바꾸기"
+                className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold ${
+                  showReplace ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                <Replace className="h-3 w-3" /> 바꾸기
+              </button>
+
+              <span className="shrink-0 text-[11px] font-semibold text-slate-600 tabular-nums">
+                {searchQuery.trim()
+                  ? searchMatches.length > 0
+                    ? `${activeMatchIdx + 1} / ${searchMatches.length}`
+                    : '0건'
+                  : ''}
+              </span>
+
+              <button
+                type="button"
+                disabled={searchMatches.length === 0}
+                onClick={() => jumpToMatch(activeMatchIdx - 1)}
+                className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
+                title="이전 결과"
+              >
+                <ChevronUp className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                disabled={searchMatches.length === 0}
+                onClick={() => jumpToMatch(activeMatchIdx + 1)}
+                className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
+                title="다음 결과"
+              >
+                <ChevronDown className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSearch(false);
+                  setShowReplace(false);
+                  setSearchQuery('');
                 }}
-                placeholder="셀 내용 또는 수식 검색..."
-                className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-2 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-              />
+                className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                title="검색 닫기"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setSearchAllSheets((v) => !v)}
-              className={`h-8 shrink-0 rounded-lg px-2 text-[11px] font-semibold ${
-                searchAllSheets
-                  ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
-                  : 'bg-slate-100 text-slate-600'
-              }`}
-            >
-              {searchAllSheets ? '전체 시트' : '현재 시트'}
-            </button>
-
-            <span className="shrink-0 text-[11px] font-semibold text-slate-600 tabular-nums">
-              {searchQuery.trim()
-                ? searchMatches.length > 0
-                  ? `${activeMatchIdx + 1} / ${searchMatches.length}`
-                  : '0건'
-                : ''}
-            </span>
-
-            <button
-              type="button"
-              disabled={searchMatches.length === 0}
-              onClick={() => jumpToMatch(activeMatchIdx - 1)}
-              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
-              title="이전 결과"
-            >
-              <ChevronUp className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              disabled={searchMatches.length === 0}
-              onClick={() => jumpToMatch(activeMatchIdx + 1)}
-              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
-              title="다음 결과"
-            >
-              <ChevronDown className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setShowSearch(false);
-                setSearchQuery('');
-              }}
-              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
-              title="검색 닫기"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            {showReplace && (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={replaceText}
+                  onChange={(e) => setReplaceText(e.target.value)}
+                  placeholder="바꿀 내용 입력..."
+                  className="h-8 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                />
+                <button
+                  type="button"
+                  disabled={searchMatches.length === 0}
+                  onClick={replaceCurrentMatch}
+                  className="h-8 shrink-0 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-bold text-white disabled:opacity-40"
+                >
+                  바꾸기
+                </button>
+                <button
+                  type="button"
+                  disabled={searchMatches.length === 0}
+                  onClick={replaceAllMatches}
+                  className="h-8 shrink-0 rounded-lg bg-slate-800 px-2.5 text-[11px] font-bold text-white disabled:opacity-40"
+                >
+                  모두 바꾸기
+                </button>
+              </div>
+            )}
           </div>
         )}
 

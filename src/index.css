@@ -119,6 +119,18 @@
   margin: 0.5rem 0;
 }
 
+.word-search-match {
+  background-color: #fef08a;
+  color: #0f172a;
+  border-radius: 2px;
+}
+
+.word-search-match-active {
+  background-color: #f97316;
+  color: #ffffff;
+  border-radius: 2px;
+}
+
 /* Hide scrollbars nicely on mobile toolbars */
 .no-scrollbar::-webkit-scrollbar {
   display: none;

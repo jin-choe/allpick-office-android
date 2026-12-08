@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignLeft,
@@ -8,6 +8,8 @@ import {
   ArrowRight,
   ArrowUp,
   Bold,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Image as ImageIcon,
   ImagePlus,
@@ -17,11 +19,12 @@ import {
   PaintBucket,
   Plus,
   RefreshCw,
+  Replace,
+  Search,
   Table as TableIcon,
   Trash2,
   Type,
-  ZoomIn,
-  ZoomOut,
+  X,
 } from 'lucide-react';
 import {
   PptxSession,
@@ -37,6 +40,31 @@ import type { EditorHandle } from '../types/document';
 interface PptEditorProps {
   data: Uint8Array;
   onDirtyChange: (dirty: boolean) => void;
+}
+
+interface PptSearchMatch {
+  slideIdx: number;
+  elementId: string;
+  kind: 'text' | 'table';
+  rowIdx?: number;
+  colIdx?: number;
+}
+
+function renderHighlightedText(text: string, query: string): React.ReactNode {
+  const q = query.trim();
+  if (!q) return text;
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = text.split(new RegExp(`(${escaped})`, 'gi'));
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) =>
+    part.toLowerCase() === q.toLowerCase() ? (
+      <mark key={idx} className="rounded-xs bg-amber-300 px-0.5 text-slate-950">
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  );
 }
 
 const SLIDE_BG_SWATCHES = ['#FFFFFF', '#F8FAFC', '#EFF6FF', '#FEFCE8', '#0F172A', '#1E293B'];
@@ -55,12 +83,20 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
   const slideStageRef = useRef<HTMLDivElement>(null);
   const viewportWrapRef = useRef<HTMLDivElement>(null);
   const stageScrollRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [slides, setSlides] = useState<PptSlideModel[]>([]);
   const [aspectRatio, setAspectRatio] = useState(16 / 9);
   const [slideWidthPt, setSlideWidthPt] = useState(720);
   const [baseStageWidth, setBaseStageWidth] = useState(360);
   const [zoom, setZoom] = useState(1);
+
+  // Search & Replace state
+  const [showSearch, setShowSearch] = useState(false);
+  const [showReplace, setShowReplace] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
 
   usePinchZoom(stageScrollRef, {
     min: MIN_ZOOM,
@@ -106,6 +142,9 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
           setActiveIdx(0);
           setSelectedId(null);
           setZoom(1);
+          setSearchQuery('');
+          setShowSearch(false);
+          setShowReplace(false);
           onDirtyChange(false);
         }
       } catch (err) {
@@ -136,6 +175,110 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
   const activeSlide = slides[activeIdx];
   const selectedEl: PptElement | null =
     activeSlide?.elements.find((e) => e.id === selectedId) ?? null;
+
+  // All-slides search across text boxes and tables
+  const searchMatches = useMemo<PptSearchMatch[]>(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const results: PptSearchMatch[] = [];
+    slides.forEach((slide, sIdx) => {
+      for (const el of slide.elements) {
+        if (el.kind === 'text' && el.hasText && el.text.toLowerCase().includes(q)) {
+          results.push({ slideIdx: sIdx, elementId: el.id, kind: 'text' });
+        } else if (el.kind === 'table') {
+          el.rows.forEach((row, rIdx) => {
+            row.forEach((cell, cIdx) => {
+              if (cell.text.toLowerCase().includes(q)) {
+                results.push({ slideIdx: sIdx, elementId: el.id, kind: 'table', rowIdx: rIdx, colIdx: cIdx });
+              }
+            });
+          });
+        }
+      }
+    });
+    return results;
+  }, [slides, searchQuery]);
+
+  const jumpToMatch = (idx: number) => {
+    if (searchMatches.length === 0) return;
+    const normalized = ((idx % searchMatches.length) + searchMatches.length) % searchMatches.length;
+    setActiveMatchIdx(normalized);
+    const match = searchMatches[normalized];
+    setActiveIdx(match.slideIdx);
+    setSelectedId(match.elementId);
+  };
+
+  useEffect(() => {
+    if (searchQuery.trim() && searchMatches.length > 0) {
+      setActiveMatchIdx(0);
+      const first = searchMatches[0];
+      setActiveIdx(first.slideIdx);
+      setSelectedId(first.elementId);
+    } else {
+      setActiveMatchIdx(0);
+    }
+  }, [searchQuery]);
+
+  const replaceInPptElement = (el: PptElement, regex: RegExp, replacement: string): PptElement => {
+    if (el.kind === 'text' && el.hasText) {
+      const nextText = el.text.replace(regex, replacement);
+      if (nextText === el.text) return el;
+      const nextParagraphs = el.paragraphs.map((p) => ({
+        ...p,
+        text: p.text.replace(regex, replacement),
+        runs: p.runs?.map((r) => ({ ...r, text: r.text.replace(regex, replacement) })),
+      }));
+      return { ...el, text: nextText, paragraphs: nextParagraphs, modified: true };
+    }
+    if (el.kind === 'table') {
+      let changed = false;
+      const nextRows = el.rows.map((row) =>
+        row.map((cell) => {
+          const next = cell.text.replace(regex, replacement);
+          if (next !== cell.text) changed = true;
+          return { ...cell, text: next };
+        }),
+      );
+      return changed ? { ...el, rows: nextRows, modified: true } : el;
+    }
+    return el;
+  };
+
+  const handleReplaceCurrent = () => {
+    const q = searchQuery.trim();
+    if (!q || searchMatches.length === 0) return;
+    const match = searchMatches[activeMatchIdx];
+    if (!match) return;
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'gi');
+    setSlides((prev) =>
+      prev.map((slide, sIdx) =>
+        sIdx !== match.slideIdx
+          ? slide
+          : {
+              ...slide,
+              elements: slide.elements.map((el) =>
+                el.id === match.elementId ? replaceInPptElement(el, regex, replaceText) : el,
+              ),
+            },
+      ),
+    );
+    onDirtyChange(true);
+  };
+
+  const handleReplaceAll = () => {
+    const q = searchQuery.trim();
+    if (!q || searchMatches.length === 0) return;
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'gi');
+    setSlides((prev) =>
+      prev.map((slide) => ({
+        ...slide,
+        elements: slide.elements.map((el) => replaceInPptElement(el, regex, replaceText)),
+      })),
+    );
+    onDirtyChange(true);
+  };
 
   const updateActiveSlide = (updater: (slide: PptSlideModel) => PptSlideModel) => {
     setSlides((prev) => prev.map((s, idx) => (idx === activeIdx ? updater(s) : s)));
@@ -505,7 +648,9 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                       }}
                       className="overflow-hidden border border-slate-300/80 px-2 py-1 align-middle break-words"
                     >
-                      {cell.text}
+                      {showSearch && searchQuery.trim()
+                        ? renderHighlightedText(cell.text, searchQuery)
+                        : cell.text}
                     </td>
                   ))}
                 </tr>
@@ -589,10 +734,14 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                           color: r.color,
                         }}
                       >
-                        {r.text}
+                        {showSearch && searchQuery.trim()
+                          ? renderHighlightedText(r.text, searchQuery)
+                          : r.text}
                       </span>
                     ))
-                  : p.text || '\u00A0'}
+                  : showSearch && searchQuery.trim()
+                    ? renderHighlightedText(p.text || '\u00A0', searchQuery)
+                    : p.text || '\u00A0'}
               </div>
             );
           })}
@@ -623,42 +772,69 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
         onChange={handleReplaceImage}
       />
 
-      {/* Top Slide Action + Zoom Toolbar */}
+      {/* Top Pinned Search + Slide Action + Zoom Toolbar */}
       <div className="border-b border-slate-200 bg-white px-2 py-1.5 shadow-2xs">
-        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto text-xs">
-          {/* Zoom controls (50% ~ 300% + Fit + Pinch) */}
+        <div className="flex items-center gap-1.5 text-xs">
+          {/* Pinned Search Button */}
           <button
             type="button"
-            title="축소 (최소 50%)"
-            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - 0.25) * 100) / 100))}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+            title="전체 슬라이드 단어 검색"
+            onClick={() => {
+              setShowSearch((prev) => {
+                const next = !prev;
+                if (next) setTimeout(() => searchInputRef.current?.focus(), 40);
+                else {
+                  setShowReplace(false);
+                  setSearchQuery('');
+                }
+                return next;
+              });
+            }}
+            className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2.5 text-xs font-bold shadow-2xs transition ${
+              showSearch
+                ? 'bg-orange-600 text-white'
+                : 'bg-orange-50 text-orange-700 ring-1 ring-orange-200 hover:bg-orange-100'
+            }`}
           >
-            <ZoomOut className="h-4 w-4" />
+            <Search className="h-3.5 w-3.5" /> 검색
           </button>
-          <button
-            type="button"
-            title="화면 맞춤 (100%)"
-            onClick={() => setZoom(1)}
-            className="h-8 shrink-0 rounded-lg bg-slate-100 px-2 font-bold text-slate-700"
-          >
-            {Math.round(zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            title="확대 (최대 300%)"
-            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + 0.25) * 100) / 100))}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
-          >
-            <ZoomIn className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            title="화면 맞춤"
-            onClick={() => setZoom(1)}
-            className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-orange-50 px-2 font-semibold text-orange-700 hover:bg-orange-100"
-          >
-            <Maximize2 className="h-3.5 w-3.5" /> 맞춤
-          </button>
+
+          <div className="h-5 w-px shrink-0 bg-slate-200" />
+
+          <div className="no-scrollbar flex flex-1 items-center gap-1.5 overflow-x-auto">
+            {/* Zoom controls (50% ~ 300% + Fit + Pinch) using clear - / + icons */}
+            <button
+              type="button"
+              title="축소 (최소 50%)"
+              onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - 0.25) * 100) / 100))}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="화면 맞춤 (100%)"
+              onClick={() => setZoom(1)}
+              className="h-8 shrink-0 rounded-lg bg-slate-100 px-2 font-bold text-slate-700"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              title="확대 (최대 300%)"
+              onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + 0.25) * 100) / 100))}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title="화면 맞춤"
+              onClick={() => setZoom(1)}
+              className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-2 font-semibold text-slate-700 hover:bg-slate-200"
+            >
+              <Maximize2 className="h-3.5 w-3.5" /> 맞춤
+            </button>
 
           <div className="mx-0.5 h-5 w-px shrink-0 bg-slate-200" />
 
@@ -711,16 +887,122 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
           >
             <Copy className="h-3.5 w-3.5" /> 복제
           </button>
-          {slides.length > 1 && (
-            <button
-              type="button"
-              onClick={handleDeleteSlide}
-              className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-rose-50 px-2.5 font-medium text-rose-600 hover:bg-rose-100"
-            >
-              <Trash2 className="h-3.5 w-3.5" /> 삭제
-            </button>
-          )}
+            {slides.length > 1 && (
+              <button
+                type="button"
+                onClick={handleDeleteSlide}
+                className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-rose-50 px-2.5 font-medium text-rose-600 hover:bg-rose-100"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> 삭제
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* PPT All-Slides Search & Replace Bar */}
+        {showSearch && (
+          <div className="mt-1.5 space-y-1.5 border-t border-slate-100 pt-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="relative flex min-w-[150px] flex-1 items-center">
+                <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      jumpToMatch(e.shiftKey ? activeMatchIdx - 1 : activeMatchIdx + 1);
+                    } else if (e.key === 'Escape') {
+                      setShowSearch(false);
+                      setSearchQuery('');
+                    }
+                  }}
+                  placeholder="전체 슬라이드 텍스트·표 검색..."
+                  className="h-8 w-full rounded-lg border border-slate-200 bg-slate-50 pr-2 pl-8 text-xs text-slate-900 outline-none focus:border-orange-500 focus:bg-white"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowReplace((v) => !v)}
+                className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-semibold ${
+                  showReplace ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                <Replace className="h-3 w-3" /> 바꾸기
+              </button>
+
+              <span className="shrink-0 text-[11px] font-semibold text-slate-600 tabular-nums">
+                {searchQuery.trim()
+                  ? searchMatches.length > 0
+                    ? `${activeMatchIdx + 1} / ${searchMatches.length} (슬라이드 ${searchMatches[activeMatchIdx].slideIdx + 1})`
+                    : '0건'
+                  : ''}
+              </span>
+
+              <button
+                type="button"
+                disabled={searchMatches.length === 0}
+                onClick={() => jumpToMatch(activeMatchIdx - 1)}
+                className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
+                title="이전 결과"
+              >
+                <ChevronUp className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                disabled={searchMatches.length === 0}
+                onClick={() => jumpToMatch(activeMatchIdx + 1)}
+                className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 disabled:opacity-40"
+                title="다음 결과"
+              >
+                <ChevronDown className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSearch(false);
+                  setShowReplace(false);
+                  setSearchQuery('');
+                }}
+                className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+                title="검색 닫기"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {showReplace && (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={replaceText}
+                  onChange={(e) => setReplaceText(e.target.value)}
+                  placeholder="바꿀 단어 입력..."
+                  className="h-8 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-900 outline-none focus:border-orange-500 focus:bg-white"
+                />
+                <button
+                  type="button"
+                  disabled={searchMatches.length === 0}
+                  onClick={handleReplaceCurrent}
+                  className="h-8 shrink-0 rounded-lg bg-orange-600 px-2.5 text-[11px] font-bold text-white disabled:opacity-40"
+                >
+                  바꾸기
+                </button>
+                <button
+                  type="button"
+                  disabled={searchMatches.length === 0}
+                  onClick={handleReplaceAll}
+                  className="h-8 shrink-0 rounded-lg bg-slate-800 px-2.5 text-[11px] font-bold text-white disabled:opacity-40"
+                >
+                  모두 바꾸기
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {showBgPicker && (
           <div className="mt-1.5 flex items-center gap-2 border-t border-slate-100 pt-1.5">

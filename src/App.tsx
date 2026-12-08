@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { App as CapApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -33,6 +35,12 @@ import {
   saveBytesToDevice,
 } from './services/fileService';
 import {
+  base64ToUint8,
+  consumePendingExternalFile,
+  listenExternalFiles,
+  type IncomingExternalFile,
+} from './services/nativeFileIntent';
+import {
   createBlankDocument,
   createNewDocxBytes,
   createNewPptxBytes,
@@ -58,47 +66,160 @@ export default function App() {
   const [isDirty, setIsDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [showExitModal, setShowExitModal] = useState(false);
 
   const editorRef = useRef<EditorHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const lastBackPressRef = useRef<number>(0);
 
-  const showToast = (msg: string) => {
+  // Refs for Capacitor native backButton listener so it always sees latest state
+  const activeDocRef = useRef<OpenedDocument | null>(null);
+  const isDirtyRef = useRef<boolean>(false);
+  const showExitModalRef = useRef<boolean>(false);
+  activeDocRef.current = activeDoc;
+  isDirtyRef.current = isDirty;
+  showExitModalRef.current = showExitModal;
+
+  const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
-  };
+  }, []);
 
-  const refreshRecent = async () => {
+  const refreshRecent = useCallback(async () => {
     try {
       const list = await listRecentDocuments();
       setRecentFiles(list);
     } catch {
       // IndexedDB unavailable in private contexts
     }
-  };
+  }, []);
+
+  const openDocumentRecord = useCallback(
+    async (doc: OpenedDocument) => {
+      setShowExitModal(false);
+      setActiveDoc(doc);
+      setIsDirty(false);
+      try {
+        await saveDocumentToDb(doc);
+        await refreshRecent();
+      } catch {
+        // Continue even if local cache fails
+      }
+    },
+    [refreshRecent],
+  );
+
+  const openIncomingExternalFile = useCallback(
+    async (incoming: IncomingExternalFile) => {
+      if (!incoming.base64) return;
+      const filename = incoming.name || '문서';
+      let kind = detectDocKind(filename);
+      if (!kind && incoming.mimeType) {
+        const m = incoming.mimeType.toLowerCase();
+        if (m.includes('spreadsheet') || m.includes('excel')) kind = 'xlsx';
+        else if (m.includes('wordprocessing') || m.includes('msword')) kind = 'docx';
+        else if (m.includes('presentation') || m.includes('powerpoint')) kind = 'pptx';
+        else if (m.includes('pdf')) kind = 'pdf';
+      }
+      if (!kind) {
+        showToast('지원하지 않는 파일 형식입니다. (.docx, .xlsx, .pptx, .pdf)');
+        return;
+      }
+      const bytes = base64ToUint8(incoming.base64);
+      await openDocumentRecord({
+        id: `ext-${Date.now()}`,
+        name: ensureExtension(filename, kind),
+        kind,
+        data: bytes,
+        updatedAt: Date.now(),
+        size: bytes.byteLength,
+        sourceUri: incoming.uri,
+      });
+    },
+    [openDocumentRecord, showToast],
+  );
 
   useEffect(() => {
     refreshRecent();
-  }, []);
+  }, [refreshRecent]);
 
-  const openDocumentRecord = async (doc: OpenedDocument) => {
-    setActiveDoc(doc);
+  // Listen for files opened via Android "Open With" / Share Intent
+  useEffect(() => {
+    let cleanup: (() => void) | null = null;
+    let active = true;
+
+    (async () => {
+      const pending = await consumePendingExternalFile();
+      if (active && pending) {
+        await openIncomingExternalFile(pending);
+      }
+      const unsub = await listenExternalFiles((file) => {
+        if (active) openIncomingExternalFile(file);
+      });
+      if (active) {
+        cleanup = unsub;
+      } else {
+        unsub?.();
+      }
+    })();
+
+    return () => {
+      active = false;
+      cleanup?.();
+    };
+  }, [openIncomingExternalFile]);
+
+  const closeToHome = useCallback(() => {
+    setShowExitModal(false);
+    setActiveDoc(null);
     setIsDirty(false);
-    try {
-      await saveDocumentToDb(doc);
-      await refreshRecent();
-    } catch {
-      // Continue even if local cache fails
+    refreshRecent();
+  }, [refreshRecent]);
+
+  const requestBackToHome = useCallback(() => {
+    const doc = activeDocRef.current;
+    if (!doc) return;
+    if (isDirtyRef.current && DOC_META[doc.kind].editable) {
+      setShowExitModal(true);
+    } else {
+      closeToHome();
     }
-  };
+  }, [closeToHome]);
+
+  // Handle Android hardware / gesture Back button cleanly (never exit like Home when a document is open!)
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const listenerPromise = CapApp.addListener('backButton', () => {
+      if (showExitModalRef.current) {
+        setShowExitModal(false);
+        return;
+      }
+      if (activeDocRef.current) {
+        requestBackToHome();
+        return;
+      }
+      // On Home screen: double-tap Back within 2 seconds to exit
+      const now = Date.now();
+      if (now - lastBackPressRef.current < 2000) {
+        CapApp.exitApp();
+      } else {
+        lastBackPressRef.current = now;
+        showToast('한 번 더 뒤로가기를 누르면 앱이 종료됩니다.');
+      }
+    });
+
+    return () => {
+      listenerPromise.then((h) => h.remove()).catch(() => {});
+    };
+  }, [requestBackToHome, showToast]);
 
   const handleOpenFileClick = async () => {
-    // Use File System Access API on desktop Chromium for direct overwrite capability
     const win = window as unknown as {
       showOpenFilePicker?: (opts: unknown) => Promise<FileSystemFileHandle[]>;
     };
-    if (typeof win.showOpenFilePicker === 'function') {
+    if (!Capacitor.isNativePlatform() && typeof win.showOpenFilePicker === 'function') {
       try {
         const [handle] = await win.showOpenFilePicker({
           multiple: false,
@@ -133,7 +254,6 @@ export default function App() {
         return;
       } catch (err) {
         if ((err as DOMException)?.name === 'AbortError') return;
-        // Fallback to standard file input
       }
     }
     fileInputRef.current?.click();
@@ -217,6 +337,7 @@ export default function App() {
       await refreshRecent();
       return;
     }
+    setShowExitModal(false);
     setActiveDoc(loaded);
     setIsDirty(false);
   };
@@ -228,8 +349,8 @@ export default function App() {
     showToast('최근 목록에서 삭제했습니다.');
   };
 
-  const handleSaveDocument = async () => {
-    if (!activeDoc) return;
+  const handleSaveDocument = async (closeAfterSave = false): Promise<boolean> => {
+    if (!activeDoc) return false;
     setSaving(true);
     try {
       const bytes =
@@ -253,6 +374,7 @@ export default function App() {
         activeDoc.kind,
         bytes,
         activeDoc.fileHandle,
+        activeDoc.sourceUri,
       );
       setActiveDoc((prev) =>
         prev
@@ -267,8 +389,13 @@ export default function App() {
       setIsDirty(false);
       await refreshRecent();
       showToast(res.message);
+      if (closeAfterSave) {
+        closeToHome();
+      }
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : '저장 중 오류가 발생했습니다.');
+      return false;
     } finally {
       setSaving(false);
     }
@@ -294,15 +421,6 @@ export default function App() {
     }
   };
 
-  const handleBackToHome = () => {
-    if (isDirty && !window.confirm('저장하지 않은 변경사항이 있습니다. 홈으로 돌아갈까요?')) {
-      return;
-    }
-    setActiveDoc(null);
-    setIsDirty(false);
-    refreshRecent();
-  };
-
   const filteredRecents =
     filterKind === 'all' ? recentFiles : recentFiles.filter((f) => f.kind === filterKind);
 
@@ -316,7 +434,7 @@ export default function App() {
           <button
             type="button"
             title="홈으로"
-            onClick={handleBackToHome}
+            onClick={requestBackToHome}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
           >
             <ArrowLeft className="h-5 w-5" />
@@ -350,7 +468,7 @@ export default function App() {
             <button
               type="button"
               disabled={saving}
-              onClick={handleSaveDocument}
+              onClick={() => handleSaveDocument(false)}
               className="flex h-9 shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
             >
               <Save className="h-4 w-4" />
@@ -382,6 +500,45 @@ export default function App() {
           )}
           {activeDoc.kind === 'pdf' && <PdfViewer data={activeDoc.data} />}
         </main>
+
+        {/* Native-friendly Unsaved Changes Dialog */}
+        {showExitModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
+            <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl">
+              <h3 className="text-base font-extrabold text-slate-900">변경사항을 저장할까요?</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                <b>{activeDoc.name}</b>에 저장하지 않은 수정 내용이 있습니다. 저장한 뒤 앱 홈으로 돌아갈 수 있습니다.
+              </p>
+              <div className="mt-5 flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => handleSaveDocument(true)}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-blue-600 py-3 text-sm font-bold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <Save className="h-4 w-4" />
+                  {saving ? '저장 중...' : '저장 후 닫기'}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={closeToHome}
+                  className="w-full rounded-xl bg-rose-50 py-2.5 text-sm font-semibold text-rose-600 hover:bg-rose-100"
+                >
+                  저장 안 함 (그냥 닫기)
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setShowExitModal(false)}
+                  className="w-full rounded-xl bg-slate-100 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-200"
+                >
+                  계속 편집
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {toast && (
           <div className="fixed right-4 bottom-5 left-4 z-50 mx-auto flex max-w-md items-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-xs font-medium text-white shadow-lg">

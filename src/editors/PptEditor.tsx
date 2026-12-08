@@ -9,16 +9,25 @@ import {
   ArrowUp,
   Bold,
   Copy,
+  Image as ImageIcon,
   ImagePlus,
+  Layers,
   Minus,
   PaintBucket,
   Plus,
+  RefreshCw,
+  Table as TableIcon,
   Trash2,
   Type,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   PptxSession,
+  type PptElement,
+  type PptImageElement,
   type PptSlideModel,
+  type PptTableElement,
   type PptTextElement,
 } from '../engines/pptxEngine';
 import type { EditorHandle } from '../types/document';
@@ -36,14 +45,37 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
   ref,
 ) {
   const sessionRef = useRef<PptxSession | null>(null);
-  const imageInputRef = useRef<HTMLInputElement>(null);
+  const addImageInputRef = useRef<HTMLInputElement>(null);
+  const replaceImageInputRef = useRef<HTMLInputElement>(null);
+  const slideStageRef = useRef<HTMLDivElement>(null);
+  const viewportWrapRef = useRef<HTMLDivElement>(null);
+
   const [slides, setSlides] = useState<PptSlideModel[]>([]);
   const [aspectRatio, setAspectRatio] = useState(16 / 9);
+  const [slideWidthPt, setSlideWidthPt] = useState(720);
+  const [baseStageWidth, setBaseStageWidth] = useState(360);
+  const [zoom, setZoom] = useState(1);
+
   const [activeIdx, setActiveIdx] = useState(0);
-  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showBgPicker, setShowBgPicker] = useState(false);
+  const [showElementsList, setShowElementsList] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Measure available slide viewport width for exact proportional PowerPoint scaling
+  useEffect(() => {
+    const el = viewportWrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.max(260, Math.min(el.clientWidth - 16, 840));
+      setBaseStageWidth(w);
+    };
+    measure();
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [loading]);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,9 +87,11 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
         if (!cancelled) {
           sessionRef.current = session;
           setAspectRatio(deck.aspectRatio || 16 / 9);
+          setSlideWidthPt(deck.slideWidthPt || 720);
           setSlides(deck.slides);
           setActiveIdx(0);
-          setSelectedTextId(deck.slides[0]?.texts[0]?.id ?? null);
+          setSelectedId(null);
+          setZoom(1);
           onDirtyChange(false);
         }
       } catch (err) {
@@ -86,145 +120,254 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
   );
 
   const activeSlide = slides[activeIdx];
-  const selectedText = activeSlide?.texts.find((t) => t.id === selectedTextId) ?? null;
+  const selectedEl: PptElement | null =
+    activeSlide?.elements.find((e) => e.id === selectedId) ?? null;
 
   const updateActiveSlide = (updater: (slide: PptSlideModel) => PptSlideModel) => {
     setSlides((prev) => prev.map((s, idx) => (idx === activeIdx ? updater(s) : s)));
     onDirtyChange(true);
   };
 
-  const updateSelectedText = (patch: Partial<PptTextElement>) => {
-    if (!selectedTextId) return;
+  const updateSelectedText = (patch: Partial<PptTextElement>, geomChanged = false) => {
+    if (!selectedEl || selectedEl.kind !== 'text') return;
     updateActiveSlide((slide) => ({
       ...slide,
-      texts: slide.texts.map((t) =>
-        t.id === selectedTextId ? { ...t, ...patch, modified: true } : t,
+      elements: slide.elements.map((el) => {
+        if (el.id !== selectedEl.id || el.kind !== 'text') return el;
+        const nextText = patch.text !== undefined ? patch.text : el.text;
+        const nextFont = patch.fontSize !== undefined ? patch.fontSize : el.fontSize;
+        const nextBold = patch.bold !== undefined ? patch.bold : el.bold;
+        const nextColor = patch.color !== undefined ? patch.color : el.color;
+        const nextAlign = patch.align !== undefined ? patch.align : el.align;
+        const textOrStyleChanged =
+          patch.text !== undefined ||
+          patch.fontSize !== undefined ||
+          patch.bold !== undefined ||
+          patch.color !== undefined ||
+          patch.align !== undefined;
+
+        const nextParagraphs = textOrStyleChanged
+          ? nextText.split('\n').map((line) => ({
+              text: line,
+              align: nextAlign,
+              fontSizePt: nextFont,
+              bold: nextBold,
+              italic: false,
+              color: nextColor,
+            }))
+          : el.paragraphs;
+
+        return {
+          ...el,
+          ...patch,
+          paragraphs: nextParagraphs,
+          hasText: nextText.trim().length > 0,
+          modified: el.modified || textOrStyleChanged,
+          geomModified: el.geomModified || geomChanged,
+        };
+      }),
+    }));
+  };
+
+  const updateSelectedImage = (patch: Partial<PptImageElement>, geomChanged = false) => {
+    if (!selectedEl || selectedEl.kind !== 'image') return;
+    updateActiveSlide((slide) => ({
+      ...slide,
+      elements: slide.elements.map((el) =>
+        el.id === selectedEl.id && el.kind === 'image'
+          ? { ...el, ...patch, geomModified: el.geomModified || geomChanged }
+          : el,
       ),
+    }));
+  };
+
+  const updateTableCell = (tableId: string, rIdx: number, cIdx: number, value: string) => {
+    updateActiveSlide((slide) => ({
+      ...slide,
+      elements: slide.elements.map((el) => {
+        if (el.id !== tableId || el.kind !== 'table') return el;
+        const nextRows = el.rows.map((row, ri) =>
+          ri === rIdx
+            ? row.map((cell, ci) => (ci === cIdx ? { ...cell, text: value } : cell))
+            : row,
+        );
+        return { ...el, rows: nextRows, modified: true };
+      }),
     }));
   };
 
   const handleAddTextBox = () => {
     const newId = `new-txt-${Date.now()}`;
+    const isDarkBg = activeSlide?.background === '#0F172A' || activeSlide?.background === '#1E293B';
+    const color = isDarkBg ? '#FFFFFF' : '#0F172A';
     const newBox: PptTextElement = {
+      kind: 'text',
       id: newId,
       text: '새 텍스트를 입력하세요',
+      paragraphs: [
+        {
+          text: '새 텍스트를 입력하세요',
+          align: 'left',
+          fontSizePt: 20,
+          bold: false,
+          italic: false,
+          color,
+        },
+      ],
       x: 12,
       y: 38,
       w: 76,
-      h: 18,
+      h: 16,
+      rotation: 0,
       fontSize: 20,
       bold: false,
-      color: activeSlide?.background === '#0F172A' || activeSlide?.background === '#1E293B' ? '#FFFFFF' : '#0F172A',
+      color,
       align: 'left',
+      vAlign: 'top',
+      shapeGeom: 'rect',
+      hasText: true,
       isNew: true,
       modified: true,
     };
     updateActiveSlide((slide) => ({
       ...slide,
-      texts: [...slide.texts, newBox],
+      elements: [...slide.elements, newBox],
     }));
-    setSelectedTextId(newId);
+    setSelectedId(newId);
   };
 
-  const handleDeleteSelectedText = () => {
-    if (!selectedText) return;
+  const handleDeleteSelected = () => {
+    if (!selectedEl) return;
+    const origId = 'originalSpId' in selectedEl ? selectedEl.originalSpId : undefined;
     updateActiveSlide((slide) => ({
       ...slide,
-      texts: slide.texts.filter((t) => t.id !== selectedText.id),
-      deletedSpIds: selectedText.originalSpId
-        ? [...slide.deletedSpIds, selectedText.originalSpId]
-        : slide.deletedSpIds,
+      elements: slide.elements.filter((e) => e.id !== selectedEl.id),
+      deletedSpIds: origId ? [...slide.deletedSpIds, origId] : slide.deletedSpIds,
     }));
-    setSelectedTextId(null);
+    setSelectedId(null);
   };
 
-  const handleInsertImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAddImage = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
+        const newId = `new-img-${Date.now()}`;
+        const newImg: PptImageElement = {
+          kind: 'image',
+          id: newId,
+          src: reader.result,
+          x: 25,
+          y: 25,
+          w: 45,
+          h: 45,
+          rotation: 0,
+          isNew: true,
+        };
         updateActiveSlide((slide) => ({
           ...slide,
-          images: [
-            ...slide.images,
-            {
-              id: `new-img-${Date.now()}`,
-              src: reader.result as string,
-              x: 25,
-              y: 25,
-              w: 48,
-              h: 48,
-              isNew: true,
-            },
-          ],
+          elements: [...slide.elements, newImg],
         }));
+        setSelectedId(newId);
       }
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleReplaceImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
     e.target.value = '';
+    if (!file || !selectedEl || selectedEl.kind !== 'image') return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        updateSelectedImage({ src: reader.result, imageReplaced: true }, false);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleAddSlide = () => {
+    const tId = `new-title-${Date.now()}`;
+    const bId = `new-body-${Date.now() + 1}`;
     const newSlide: PptSlideModel = {
       id: `new-slide-${Date.now()}`,
       background: '#FFFFFF',
       backgroundModified: true,
-      texts: [
+      masterElements: [],
+      elements: [
         {
-          id: `new-title-${Date.now()}`,
+          kind: 'text',
+          id: tId,
           text: '새 슬라이드 제목',
+          paragraphs: [
+            { text: '새 슬라이드 제목', align: 'left', fontSizePt: 28, bold: true, italic: false, color: '#0F172A' },
+          ],
           x: 8,
-          y: 12,
+          y: 10,
           w: 84,
           h: 16,
-          fontSize: 26,
+          rotation: 0,
+          fontSize: 28,
           bold: true,
           color: '#0F172A',
           align: 'left',
+          vAlign: 'middle',
+          shapeGeom: 'rect',
+          hasText: true,
           isNew: true,
           modified: true,
         },
         {
-          id: `new-body-${Date.now() + 1}`,
+          kind: 'text',
+          id: bId,
           text: '여기에 내용을 입력하세요.',
+          paragraphs: [
+            { text: '여기에 내용을 입력하세요.', align: 'left', fontSizePt: 18, bold: false, italic: false, color: '#334155' },
+          ],
           x: 8,
-          y: 34,
+          y: 30,
           w: 84,
-          h: 40,
+          h: 44,
+          rotation: 0,
           fontSize: 18,
           bold: false,
           color: '#334155',
           align: 'left',
+          vAlign: 'top',
+          shapeGeom: 'rect',
+          hasText: true,
           isNew: true,
           modified: true,
         },
       ],
-      images: [],
       deletedSpIds: [],
     };
     const insertPos = activeIdx + 1;
     setSlides((prev) => [...prev.slice(0, insertPos), newSlide, ...prev.slice(insertPos)]);
     setActiveIdx(insertPos);
-    setSelectedTextId(newSlide.texts[0].id);
+    setSelectedId(tId);
     onDirtyChange(true);
   };
 
   const handleDuplicateSlide = () => {
     if (!activeSlide) return;
+    const stamp = Date.now();
     const copy: PptSlideModel = {
       ...activeSlide,
-      id: `dup-slide-${Date.now()}`,
+      id: `dup-slide-${stamp}`,
       originalSlidePath: undefined,
       sourceSlidePath: activeSlide.originalSlidePath ?? activeSlide.sourceSlidePath,
-      texts: activeSlide.texts.map((t) => ({ ...t, id: `${t.id}-dup-${Date.now()}` })),
-      images: activeSlide.images.map((im) => ({ ...im, id: `${im.id}-dup-${Date.now()}` })),
+      masterElements: activeSlide.masterElements.map((m, i) => ({ ...m, id: `${m.id}-dm-${i}` })),
+      elements: activeSlide.elements.map((e, i) => ({ ...e, id: `${e.id}-d-${stamp}-${i}` })),
       deletedSpIds: [...activeSlide.deletedSpIds],
     };
     const insertPos = activeIdx + 1;
     setSlides((prev) => [...prev.slice(0, insertPos), copy, ...prev.slice(insertPos)]);
     setActiveIdx(insertPos);
-    setSelectedTextId(copy.texts[0]?.id ?? null);
+    setSelectedId(null);
     onDirtyChange(true);
   };
 
@@ -234,20 +377,28 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
     const nextIdx = Math.max(0, Math.min(activeIdx, nextSlides.length - 1));
     setSlides(nextSlides);
     setActiveIdx(nextIdx);
-    setSelectedTextId(nextSlides[nextIdx]?.texts[0]?.id ?? null);
+    setSelectedId(null);
     onDirtyChange(true);
   };
 
   const nudgeSelected = (dx: number, dy: number) => {
-    if (!selectedText) return;
-    updateSelectedText({
-      x: Math.max(0, Math.min(95 - selectedText.w, selectedText.x + dx)),
-      y: Math.max(0, Math.min(95 - selectedText.h, selectedText.y + dy)),
-    });
+    if (!selectedEl || selectedEl.kind === 'table') return;
+    const nextX = Math.max(-5, Math.min(98 - selectedEl.w, selectedEl.x + dx));
+    const nextY = Math.max(-5, Math.min(98 - selectedEl.h, selectedEl.y + dy));
+    if (selectedEl.kind === 'text') updateSelectedText({ x: nextX, y: nextY }, true);
+    if (selectedEl.kind === 'image') updateSelectedImage({ x: nextX, y: nextY }, true);
+  };
+
+  const resizeSelected = (dw: number, dh: number) => {
+    if (!selectedEl || selectedEl.kind === 'table') return;
+    const nextW = Math.max(6, Math.min(100, selectedEl.w + dw));
+    const nextH = Math.max(4, Math.min(100, selectedEl.h + dh));
+    if (selectedEl.kind === 'text') updateSelectedText({ w: nextW, h: nextH }, true);
+    if (selectedEl.kind === 'image') updateSelectedImage({ w: nextW, h: nextH }, true);
   };
 
   if (loading) {
-    return <div className="py-20 text-center text-sm text-slate-500">PowerPoint 슬라이드 불러오는 중...</div>;
+    return <div className="py-20 text-center text-sm text-slate-500">PowerPoint 슬라이드 분석 중...</div>;
   }
 
   if (error || !activeSlide) {
@@ -259,38 +410,247 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
     );
   }
 
+  // Exact proportional slide scale (px per PowerPoint pt) — eliminates all overlapping text!
+  const renderedWidth = Math.round(baseStageWidth * zoom);
+  const renderedHeight = Math.round(renderedWidth / aspectRatio);
+  const pxPerPt = renderedWidth / slideWidthPt;
+
+  const renderElement = (el: PptElement, isInteractive: boolean, zIdx: number) => {
+    const isSelected = isInteractive && el.id === selectedId;
+    const baseStyle: React.CSSProperties = {
+      position: 'absolute',
+      left: `${el.x}%`,
+      top: `${el.y}%`,
+      width: `${el.w}%`,
+      height: `${el.h}%`,
+      zIndex: isSelected ? 500 : zIdx,
+      transform: 'rotation' in el && el.rotation ? `rotate(${el.rotation}deg)` : undefined,
+      transformOrigin: 'center center',
+    };
+
+    if (el.kind === 'image') {
+      return (
+        <div
+          key={el.id}
+          onClick={
+            isInteractive
+              ? (e) => {
+                  e.stopPropagation();
+                  setSelectedId(el.id);
+                }
+              : undefined
+          }
+          style={baseStyle}
+          className={`${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
+            isSelected ? 'ring-2 ring-blue-500 ring-offset-1' : isInteractive ? 'hover:ring-1 hover:ring-blue-400/70' : ''
+          }`}
+        >
+          <img
+            src={el.src}
+            alt="슬라이드 이미지"
+            className="h-full w-full object-fill select-none"
+            draggable={false}
+          />
+        </div>
+      );
+    }
+
+    if (el.kind === 'table') {
+      return (
+        <div
+          key={el.id}
+          onClick={
+            isInteractive
+              ? (e) => {
+                  e.stopPropagation();
+                  setSelectedId(el.id);
+                }
+              : undefined
+          }
+          style={baseStyle}
+          className={`overflow-hidden ${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
+            isSelected ? 'ring-2 ring-emerald-500 ring-offset-1' : isInteractive ? 'hover:ring-1 hover:ring-emerald-400' : ''
+          }`}
+        >
+          <table className="h-full w-full border-collapse table-fixed">
+            <tbody>
+              {el.rows.map((row, ri) => (
+                <tr key={ri}>
+                  {row.map((cell, ci) => (
+                    <td
+                      key={ci}
+                      style={{
+                        backgroundColor: cell.fillColor || 'rgba(255,255,255,0.85)',
+                        color: cell.color,
+                        fontWeight: cell.bold ? 700 : 400,
+                        fontSize: `${Math.max(5, cell.fontSizePt * pxPerPt)}px`,
+                        lineHeight: 1.15,
+                      }}
+                      className="overflow-hidden border border-slate-300/80 px-1 py-0.5 align-middle break-words"
+                    >
+                      {cell.text}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    }
+
+    // Shape / Text box
+    const radiusStyle =
+      el.shapeGeom === 'ellipse'
+        ? '9999px'
+        : el.shapeGeom === 'roundRect'
+          ? `${Math.max(3, 6 * pxPerPt)}px`
+          : '0px';
+    const justifyContent =
+      el.vAlign === 'middle' ? 'center' : el.vAlign === 'bottom' ? 'flex-end' : 'flex-start';
+
+    return (
+      <div
+        key={el.id}
+        onClick={
+          isInteractive
+            ? (e) => {
+                e.stopPropagation();
+                setSelectedId(el.id);
+              }
+            : undefined
+        }
+        style={{
+          ...baseStyle,
+          backgroundColor: el.fillColor || 'transparent',
+          border: el.borderColor ? `1px solid ${el.borderColor}` : undefined,
+          borderRadius: radiusStyle,
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent,
+          padding: `${Math.max(1, 2.5 * pxPerPt)}px ${Math.max(2, 4 * pxPerPt)}px`,
+          overflow: 'hidden',
+          boxSizing: 'border-box',
+        }}
+        className={`${isInteractive ? 'cursor-pointer' : 'pointer-events-none'} ${
+          isSelected
+            ? 'ring-2 ring-orange-500 ring-offset-1'
+            : isInteractive && el.hasText
+              ? 'hover:ring-1 hover:ring-orange-400/70'
+              : ''
+        }`}
+      >
+        {el.hasText &&
+          el.paragraphs.map((p, pIdx) => {
+            const fontPx = Math.max(5, p.fontSizePt * pxPerPt);
+            return (
+              <div
+                key={pIdx}
+                style={{
+                  fontSize: `${fontPx}px`,
+                  lineHeight: 1.2,
+                  color: p.color,
+                  fontWeight: p.bold ? 700 : 400,
+                  fontStyle: p.italic ? 'italic' : 'normal',
+                  textAlign: p.align,
+                  wordBreak: 'keep-all',
+                  overflowWrap: 'break-word',
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {p.bullet ? `• ${p.text}` : p.text || '\u00A0'}
+              </div>
+            );
+          })}
+      </div>
+    );
+  };
+
+  const getSlideLabel = (slide: PptSlideModel, idx: number): string => {
+    const firstTxt = slide.elements.find((e): e is PptTextElement => e.kind === 'text' && e.hasText);
+    return firstTxt?.text.split('\n')[0]?.trim() || `슬라이드 ${idx + 1}`;
+  };
+
   return (
-    <div className="flex h-full flex-col bg-slate-100">
-      {/* Slide Action Toolbar */}
-      <div className="border-b border-slate-200 bg-white px-2 py-1.5">
+    <div className="flex h-full flex-col bg-slate-200/80">
+      {/* Hidden image inputs */}
+      <input
+        ref={addImageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/gif"
+        className="hidden"
+        onChange={handleAddImage}
+      />
+      <input
+        ref={replaceImageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/gif"
+        className="hidden"
+        onChange={handleReplaceImage}
+      />
+
+      {/* Top Slide Action + Zoom Toolbar */}
+      <div className="border-b border-slate-200 bg-white px-2 py-1.5 shadow-2xs">
         <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto text-xs">
+          {/* Zoom controls */}
+          <button
+            type="button"
+            title="축소"
+            onClick={() => setZoom((z) => Math.max(1, Math.round((z - 0.25) * 100) / 100))}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+          >
+            <ZoomOut className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            title="화면 맞춤"
+            onClick={() => setZoom(1)}
+            className="h-8 shrink-0 rounded-lg bg-slate-100 px-2 font-bold text-slate-700"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            title="확대"
+            onClick={() => setZoom((z) => Math.min(2.5, Math.round((z + 0.25) * 100) / 100))}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200"
+          >
+            <ZoomIn className="h-4 w-4" />
+          </button>
+
+          <div className="mx-0.5 h-5 w-px shrink-0 bg-slate-200" />
+
           <button
             type="button"
             onClick={handleAddTextBox}
             className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-orange-600 px-2.5 font-medium text-white hover:bg-orange-700"
           >
-            <Type className="h-3.5 w-3.5" /> 텍스트 추가
+            <Type className="h-3.5 w-3.5" /> 텍스트
           </button>
           <button
             type="button"
-            onClick={() => imageInputRef.current?.click()}
+            onClick={() => addImageInputRef.current?.click()}
             className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-2.5 font-medium text-slate-700 hover:bg-slate-200"
           >
             <ImagePlus className="h-3.5 w-3.5" /> 이미지
           </button>
-          <input
-            ref={imageInputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/gif"
-            className="hidden"
-            onChange={handleInsertImage}
-          />
+          <button
+            type="button"
+            onClick={() => setShowElementsList((v) => !v)}
+            className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2.5 font-medium ${
+              showElementsList
+                ? 'bg-slate-800 text-white'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" /> 요소 ({activeSlide.elements.length})
+          </button>
           <button
             type="button"
             onClick={() => setShowBgPicker((v) => !v)}
             className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-2.5 font-medium text-slate-700 hover:bg-slate-200"
           >
-            <PaintBucket className="h-3.5 w-3.5" /> 배경색
+            <PaintBucket className="h-3.5 w-3.5" /> 배경
           </button>
 
           <div className="mx-0.5 h-5 w-px shrink-0 bg-slate-200" />
@@ -328,7 +688,12 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                 key={hex}
                 type="button"
                 onClick={() => {
-                  updateActiveSlide((s) => ({ ...s, background: hex, backgroundModified: true }));
+                  updateActiveSlide((s) => ({
+                    ...s,
+                    background: hex,
+                    backgroundImage: undefined,
+                    backgroundModified: true,
+                  }));
                   setShowBgPicker(false);
                 }}
                 className="h-6 w-6 rounded-full border border-slate-300"
@@ -337,108 +702,114 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
             ))}
           </div>
         )}
+
+        {/* Quick Elements Picker Drawer (great when elements are layered on mobile) */}
+        {showElementsList && (
+          <div className="mt-1.5 max-h-40 overflow-y-auto border-t border-slate-100 pt-1.5">
+            <div className="flex flex-wrap gap-1.5">
+              {activeSlide.elements.map((el, idx) => {
+                const isSel = el.id === selectedId;
+                const label =
+                  el.kind === 'text'
+                    ? el.hasText
+                      ? el.text.replace(/\s+/g, ' ').slice(0, 22)
+                      : `도형 #${idx + 1}`
+                    : el.kind === 'image'
+                      ? `이미지 #${idx + 1}`
+                      : `표 (${el.rows.length}행)`;
+                return (
+                  <button
+                    key={el.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedId(el.id);
+                      setShowElementsList(false);
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      isSel
+                        ? 'bg-orange-600 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {el.kind === 'text' && <Type className="h-3 w-3 shrink-0" />}
+                    {el.kind === 'image' && <ImageIcon className="h-3 w-3 shrink-0" />}
+                    {el.kind === 'table' && <TableIcon className="h-3 w-3 shrink-0" />}
+                    <span className="max-w-[150px] truncate">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Main Slide Preview + Mobile Text Editor Panel */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 sm:px-6">
-        {/* Visual Slide Canvas */}
-        <div className="mx-auto max-w-3xl">
+      {/* Main Scrollable Slide Stage + Selected Element Inspector */}
+      <div ref={viewportWrapRef} className="flex-1 overflow-y-auto px-2 py-3 sm:px-5">
+        {/* Scrollable Zoom Container */}
+        <div className="mx-auto max-w-[860px] overflow-x-auto pb-2">
           <div
-            onClick={() => setSelectedTextId(null)}
+            ref={slideStageRef}
+            onClick={() => setSelectedId(null)}
             style={{
-              aspectRatio: String(aspectRatio),
+              width: `${renderedWidth}px`,
+              height: `${renderedHeight}px`,
               backgroundColor: activeSlide.background,
+              backgroundImage: activeSlide.backgroundImage
+                ? `url("${activeSlide.backgroundImage}")`
+                : undefined,
+              backgroundSize: 'cover',
+              backgroundPosition: 'center',
             }}
-            className="relative w-full overflow-hidden rounded-xl border border-slate-300 shadow-md"
+            className="relative mx-auto overflow-hidden rounded-lg border border-slate-300 shadow-md"
           >
-            {activeSlide.images.map((img) => (
-              <img
-                key={img.id}
-                src={img.src}
-                alt="슬라이드 이미지"
-                style={{
-                  left: `${img.x}%`,
-                  top: `${img.y}%`,
-                  width: `${img.w}%`,
-                  height: `${img.h}%`,
-                }}
-                className="pointer-events-none absolute object-contain"
-              />
-            ))}
+            {/* 1. Master / Layout decorative background layer */}
+            {activeSlide.masterElements.map((mEl, i) => renderElement(mEl, false, i + 1))}
 
-            {activeSlide.texts.map((txt) => {
-              const isSelected = txt.id === selectedTextId;
-              // Responsive font scaling so text fits nicely inside mobile preview canvas
-              const scaledFontPx = Math.max(10, Math.min(28, txt.fontSize * 0.65));
-              return (
-                <div
-                  key={txt.id}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setSelectedTextId(txt.id);
-                  }}
-                  style={{
-                    left: `${txt.x}%`,
-                    top: `${txt.y}%`,
-                    width: `${txt.w}%`,
-                    minHeight: `${txt.h}%`,
-                    color: txt.color,
-                    fontWeight: txt.bold ? 700 : 400,
-                    fontSize: `${scaledFontPx}px`,
-                    textAlign: txt.align,
-                  }}
-                  className={`absolute cursor-pointer overflow-hidden whitespace-pre-wrap rounded px-1.5 py-0.5 leading-snug transition ${
-                    isSelected
-                      ? 'z-10 ring-2 ring-orange-500 ring-offset-1 bg-orange-500/5'
-                      : 'hover:ring-1 hover:ring-orange-300'
-                  }`}
-                >
-                  {txt.text || '(빈 텍스트)'}
-                </div>
-              );
-            })}
+            {/* 2. Editable slide elements in exact XML Z-order */}
+            {activeSlide.elements.map((el, i) => renderElement(el, true, 100 + i))}
 
-            <div className="pointer-events-none absolute right-2 bottom-1.5 rounded bg-black/40 px-1.5 py-0.5 text-[10px] font-medium text-white">
+            <div className="pointer-events-none absolute right-2 bottom-1.5 z-[600] rounded bg-black/50 px-1.5 py-0.5 text-[10px] font-semibold text-white">
               {activeIdx + 1} / {slides.length}
             </div>
           </div>
+        </div>
 
-          {/* Mobile-friendly Inspector for Selected Text Box */}
-          {selectedText ? (
-            <div className="mt-3 rounded-xl border border-orange-200 bg-white p-3 shadow-xs">
+        {/* Context Inspector for Selected Element */}
+        <div className="mx-auto mt-2 max-w-[840px]">
+          {selectedEl?.kind === 'text' && (
+            <div className="rounded-xl border border-orange-200 bg-white p-3 shadow-xs">
               <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-bold text-orange-700">선택된 텍스트 상자 편집</span>
+                <span className="text-xs font-bold text-orange-700">텍스트 상자 편집</span>
                 <button
                   type="button"
-                  onClick={handleDeleteSelectedText}
+                  onClick={handleDeleteSelected}
                   className="flex items-center gap-1 rounded-md bg-rose-50 px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-100"
                 >
-                  <Trash2 className="h-3.5 w-3.5" /> 상자 삭제
+                  <Trash2 className="h-3.5 w-3.5" /> 삭제
                 </button>
               </div>
 
               <textarea
                 rows={3}
-                value={selectedText.text}
+                value={selectedEl.text}
                 onChange={(e) => updateSelectedText({ text: e.target.value })}
                 placeholder="슬라이드 텍스트를 수정하세요..."
                 className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-sm text-slate-900 outline-none focus:border-orange-500 focus:bg-white"
               />
 
-              {/* Style & Position Controls */}
               <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
                 <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50">
                   <button
                     type="button"
-                    onClick={() => updateSelectedText({ fontSize: Math.max(10, selectedText.fontSize - 2) })}
+                    onClick={() => updateSelectedText({ fontSize: Math.max(8, selectedEl.fontSize - 2) })}
                     className="p-1.5 text-slate-700 hover:bg-slate-200"
                   >
                     <Minus className="h-3.5 w-3.5" />
                   </button>
-                  <span className="min-w-[42px] text-center font-semibold">{selectedText.fontSize}pt</span>
+                  <span className="min-w-[42px] text-center font-semibold">{selectedEl.fontSize}pt</span>
                   <button
                     type="button"
-                    onClick={() => updateSelectedText({ fontSize: Math.min(72, selectedText.fontSize + 2) })}
+                    onClick={() => updateSelectedText({ fontSize: Math.min(84, selectedEl.fontSize + 2) })}
                     className="p-1.5 text-slate-700 hover:bg-slate-200"
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -447,9 +818,9 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
 
                 <button
                   type="button"
-                  onClick={() => updateSelectedText({ bold: !selectedText.bold })}
+                  onClick={() => updateSelectedText({ bold: !selectedEl.bold })}
                   className={`flex h-8 w-8 items-center justify-center rounded-lg border ${
-                    selectedText.bold
+                    selectedEl.bold
                       ? 'border-orange-600 bg-orange-600 text-white'
                       : 'border-slate-200 bg-white text-slate-700'
                   }`}
@@ -464,7 +835,7 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                       type="button"
                       onClick={() => updateSelectedText({ align: al })}
                       className={`p-1.5 ${
-                        selectedText.align === al
+                        selectedEl.align === al
                           ? 'bg-orange-100 text-orange-700'
                           : 'bg-white text-slate-600'
                       }`}
@@ -483,7 +854,7 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                       type="button"
                       onClick={() => updateSelectedText({ color: hex })}
                       className={`h-6 w-6 rounded-full border ${
-                        selectedText.color.toUpperCase() === hex
+                        selectedEl.color.toUpperCase() === hex
                           ? 'ring-2 ring-orange-500 ring-offset-1'
                           : 'border-slate-300'
                       }`}
@@ -492,33 +863,35 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                   ))}
                 </div>
 
-                {/* Position Nudger */}
                 <div className="ml-auto flex items-center gap-1">
-                  <span className="text-[11px] text-slate-400">위치:</span>
                   <button
                     type="button"
-                    onClick={() => nudgeSelected(-3, 0)}
+                    title="왼쪽으로 이동"
+                    onClick={() => nudgeSelected(-2, 0)}
                     className="rounded border border-slate-200 p-1 hover:bg-slate-100"
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => nudgeSelected(0, -3)}
+                    title="위로 이동"
+                    onClick={() => nudgeSelected(0, -2)}
                     className="rounded border border-slate-200 p-1 hover:bg-slate-100"
                   >
                     <ArrowUp className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => nudgeSelected(0, 3)}
+                    title="아래로 이동"
+                    onClick={() => nudgeSelected(0, 2)}
                     className="rounded border border-slate-200 p-1 hover:bg-slate-100"
                   >
                     <ArrowDown className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => nudgeSelected(3, 0)}
+                    title="오른쪽으로 이동"
+                    onClick={() => nudgeSelected(2, 0)}
                     className="rounded border border-slate-200 p-1 hover:bg-slate-100"
                   >
                     <ArrowRight className="h-3.5 w-3.5" />
@@ -526,9 +899,125 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
                 </div>
               </div>
             </div>
-          ) : (
-            <div className="mt-3 rounded-xl border border-dashed border-slate-300 bg-white/70 px-4 py-3 text-center text-xs text-slate-500">
-              위 슬라이드에서 <b>텍스트 상자를 탭</b>하면 내용을 바로 수정할 수 있습니다.
+          )}
+
+          {selectedEl?.kind === 'image' && (
+            <div className="rounded-xl border border-blue-200 bg-white p-3 shadow-xs">
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-xs font-bold text-blue-700">
+                  <ImageIcon className="h-4 w-4" /> 이미지 편집
+                </span>
+                <button
+                  type="button"
+                  onClick={handleDeleteSelected}
+                  className="flex items-center gap-1 rounded-md bg-rose-50 px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-100"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 이미지 삭제
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => replaceImageInputRef.current?.click()}
+                  className="flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 font-bold text-white shadow-xs hover:bg-blue-700"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> 다른 이미지로 교체
+                </button>
+
+                <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1">
+                  <span className="text-[11px] text-slate-500">크기</span>
+                  <button
+                    type="button"
+                    onClick={() => resizeSelected(-4, -4)}
+                    className="rounded p-1 hover:bg-slate-200"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => resizeSelected(4, 4)}
+                    className="rounded p-1 hover:bg-slate-200"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="ml-auto flex items-center gap-1">
+                  <span className="text-[11px] text-slate-400">위치:</span>
+                  <button
+                    type="button"
+                    onClick={() => nudgeSelected(-2, 0)}
+                    className="rounded border border-slate-200 p-1.5 hover:bg-slate-100"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => nudgeSelected(0, -2)}
+                    className="rounded border border-slate-200 p-1.5 hover:bg-slate-100"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => nudgeSelected(0, 2)}
+                    className="rounded border border-slate-200 p-1.5 hover:bg-slate-100"
+                  >
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => nudgeSelected(2, 0)}
+                    className="rounded border border-slate-200 p-1.5 hover:bg-slate-100"
+                  >
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {selectedEl?.kind === 'table' && (
+            <div className="rounded-xl border border-emerald-200 bg-white p-3 shadow-xs">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-xs font-bold text-emerald-700">
+                  <TableIcon className="h-4 w-4" /> 표 내용 편집 ({selectedEl.rows.length}행)
+                </span>
+                <button
+                  type="button"
+                  onClick={handleDeleteSelected}
+                  className="flex items-center gap-1 rounded-md bg-rose-50 px-2 py-1 text-xs font-medium text-rose-600 hover:bg-rose-100"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> 표 삭제
+                </button>
+              </div>
+              <div className="max-h-48 overflow-auto">
+                <table className="w-full border-collapse text-xs">
+                  <tbody>
+                    {(selectedEl as PptTableElement).rows.map((row, ri) => (
+                      <tr key={ri}>
+                        {row.map((cell, ci) => (
+                          <td key={ci} className="border border-slate-200 p-1">
+                            <input
+                              type="text"
+                              value={cell.text}
+                              onChange={(e) => updateTableCell(selectedEl.id, ri, ci, e.target.value)}
+                              className="w-full min-w-[60px] rounded px-1.5 py-1 outline-none focus:bg-emerald-50"
+                            />
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {!selectedEl && (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white/80 px-4 py-2.5 text-center text-xs text-slate-500">
+              슬라이드 위의 <b>텍스트 · 이미지 · 표</b>를 탭하거나 상단 <b>요소</b> 버튼을 눌러 바로 수정하세요. (확대 버튼으로 크게 볼 수 있습니다)
             </div>
           )}
         </div>
@@ -537,30 +1026,29 @@ export const PptEditor = forwardRef<EditorHandle, PptEditorProps>(function PptEd
       {/* Bottom Slide Thumbnail Strip */}
       <div className="safe-bottom border-t border-slate-200 bg-white px-2.5 py-2">
         <div className="no-scrollbar flex items-center gap-2 overflow-x-auto">
-          {slides.map((s, idx) => {
-            const firstLine = s.texts[0]?.text.split('\n')[0] || `슬라이드 ${idx + 1}`;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => {
-                  setActiveIdx(idx);
-                  setSelectedTextId(s.texts[0]?.id ?? null);
-                }}
-                style={{ backgroundColor: s.background }}
-                className={`relative flex h-14 w-24 shrink-0 flex-col justify-between overflow-hidden rounded-lg border p-1.5 text-left transition ${
-                  idx === activeIdx
-                    ? 'border-orange-600 ring-2 ring-orange-500/40'
-                    : 'border-slate-300 opacity-80 hover:opacity-100'
-                }`}
-              >
-                <span className="truncate text-[10px] font-semibold text-slate-700">{firstLine}</span>
-                <span className="self-end rounded bg-black/50 px-1 text-[9px] font-bold text-white">
-                  {idx + 1}
-                </span>
-              </button>
-            );
-          })}
+          {slides.map((s, idx) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => {
+                setActiveIdx(idx);
+                setSelectedId(null);
+              }}
+              style={{ backgroundColor: s.background }}
+              className={`relative flex h-14 w-24 shrink-0 flex-col justify-between overflow-hidden rounded-lg border p-1.5 text-left transition ${
+                idx === activeIdx
+                  ? 'border-orange-600 ring-2 ring-orange-500/40'
+                  : 'border-slate-300 opacity-80 hover:opacity-100'
+              }`}
+            >
+              <span className="truncate text-[10px] font-semibold text-slate-700">
+                {getSlideLabel(s, idx)}
+              </span>
+              <span className="self-end rounded bg-black/55 px-1 text-[9px] font-bold text-white">
+                {idx + 1}
+              </span>
+            </button>
+          ))}
         </div>
       </div>
     </div>

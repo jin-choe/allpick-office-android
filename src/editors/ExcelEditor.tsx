@@ -9,6 +9,8 @@ import {
   PaintBucket,
   Plus,
   Trash2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   cellKey,
@@ -32,12 +34,15 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
   ref,
 ) {
   const sessionRef = useRef<ExcelSession | null>(null);
+  const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
+
   const [sheets, setSheets] = useState<SheetSnapshot[]>([]);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [selected, setSelected] = useState<{ r: number; c: number }>({ r: 1, c: 1 });
   const [editingInline, setEditingInline] = useState(false);
   const [formulaText, setFormulaText] = useState('');
   const [showBgPicker, setShowBgPicker] = useState(false);
+  const [zoom, setZoom] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -170,6 +175,39 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
     onDirtyChange(true);
   };
 
+  // Pinch-to-zoom support on touch devices
+  const getTouchDistance = (touches: React.TouchList): number => {
+    const dx = touches[0].clientX - touches[1].clientX;
+    const dy = touches[0].clientY - touches[1].clientY;
+    return Math.hypot(dx, dy);
+  };
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 2) {
+      pinchStartRef.current = {
+        dist: getTouchDistance(e.touches),
+        zoom,
+      };
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length === 2 && pinchStartRef.current) {
+      const dist = getTouchDistance(e.touches);
+      if (pinchStartRef.current.dist > 10) {
+        const scale = dist / pinchStartRef.current.dist;
+        const nextZoom = Math.max(0.6, Math.min(2.2, Math.round(pinchStartRef.current.zoom * scale * 20) / 20));
+        setZoom(nextZoom);
+      }
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (e.touches.length < 2) {
+      pinchStartRef.current = null;
+    }
+  };
+
   if (loading) {
     return <div className="py-20 text-center text-sm text-slate-500">Excel 시트 불러오는 중...</div>;
   }
@@ -184,12 +222,46 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
   }
 
   const cellAddress = `${colIndexToLetter(selected.c)}${selected.r}`;
+  const colMinW = Math.round(92 * zoom);
+  const colMaxW = Math.round(180 * zoom);
+  const rowH = Math.round(32 * zoom);
+  const headerH = Math.round(28 * zoom);
+  const rowNumW = Math.round(40 * zoom);
+  const fontPx = Math.max(9, Math.round(12 * zoom));
 
   return (
     <div className="flex h-full flex-col bg-slate-100">
-      {/* Style Toolbar */}
+      {/* Style + Zoom Toolbar */}
       <div className="border-b border-slate-200 bg-white px-2 py-1.5">
         <div className="no-scrollbar flex items-center gap-1 overflow-x-auto">
+          {/* Zoom Controls */}
+          <button
+            type="button"
+            title="축소"
+            onClick={() => setZoom((z) => Math.max(0.6, Math.round((z - 0.15) * 100) / 100))}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
+          >
+            <ZoomOut className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            title="기본 배율(100%)"
+            onClick={() => setZoom(1)}
+            className="h-7 shrink-0 rounded-md bg-slate-100 px-2 text-[11px] font-bold text-slate-700 hover:bg-slate-200"
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            title="확대"
+            onClick={() => setZoom((z) => Math.min(2.2, Math.round((z + 0.15) * 100) / 100))}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
+          >
+            <ZoomIn className="h-4 w-4" />
+          </button>
+
+          <div className="mx-1 h-5 w-px shrink-0 bg-slate-200" />
+
           <button
             type="button"
             title="굵게"
@@ -325,16 +397,25 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
         />
       </div>
 
-      {/* 2D Scrollable Grid */}
-      <div className="flex-1 overflow-auto bg-white">
-        <table className="border-collapse text-xs">
+      {/* 2D Scrollable Grid with Pinch-to-Zoom */}
+      <div
+        className="flex-1 overflow-auto bg-white"
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+      >
+        <table className="border-collapse" style={{ fontSize: `${fontPx}px` }}>
           <thead>
             <tr>
-              <th className="sticky top-0 left-0 z-20 h-7 w-10 border border-slate-300 bg-slate-100 text-slate-400" />
+              <th
+                style={{ height: headerH, width: rowNumW, minWidth: rowNumW }}
+                className="sticky top-0 left-0 z-20 border border-slate-300 bg-slate-100 text-slate-400"
+              />
               {Array.from({ length: activeSheet.colCount }, (_, i) => i + 1).map((c) => (
                 <th
                   key={c}
-                  className={`sticky top-0 z-10 h-7 min-w-[92px] border border-slate-300 px-2 font-semibold ${
+                  style={{ height: headerH, minWidth: colMinW }}
+                  className={`sticky top-0 z-10 border border-slate-300 px-2 font-semibold ${
                     selected.c === c
                       ? 'bg-emerald-100 text-emerald-800'
                       : 'bg-slate-100 text-slate-600'
@@ -349,7 +430,8 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
             {Array.from({ length: activeSheet.rowCount }, (_, i) => i + 1).map((r) => (
               <tr key={r}>
                 <td
-                  className={`sticky left-0 z-10 h-8 w-10 border border-slate-300 text-center font-medium ${
+                  style={{ height: rowH, width: rowNumW, minWidth: rowNumW }}
+                  className={`sticky left-0 z-10 border border-slate-300 text-center font-medium ${
                     selected.r === r
                       ? 'bg-emerald-100 text-emerald-800'
                       : 'bg-slate-100 text-slate-500'
@@ -360,20 +442,24 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
                 {Array.from({ length: activeSheet.colCount }, (_, i) => i + 1).map((c) => {
                   const isSel = selected.r === r && selected.c === c;
                   const cell = activeSheet.cells[cellKey(r, c)];
-                  const textAlign = cell?.align ?? (cell?.display && !Number.isNaN(Number(cell.display)) ? 'right' : 'left');
+                  const textAlign =
+                    cell?.align ??
+                    (cell?.display && !Number.isNaN(Number(cell.display)) ? 'right' : 'left');
                   return (
                     <td
                       key={c}
                       onClick={() => selectCell(r, c, false)}
                       onDoubleClick={() => selectCell(r, c, true)}
                       style={{
+                        height: rowH,
+                        maxWidth: colMaxW,
                         backgroundColor: cell?.bg || undefined,
                         color: cell?.color || '#0f172a',
                         fontWeight: cell?.bold ? 700 : 400,
                         fontStyle: cell?.italic ? 'italic' : 'normal',
                         textAlign,
                       }}
-                      className={`h-8 max-w-[180px] truncate border border-slate-200 px-2 ${
+                      className={`truncate border border-slate-200 px-2 ${
                         isSel ? 'relative z-[5] ring-2 ring-inset ring-emerald-600' : ''
                       }`}
                     >
@@ -392,7 +478,8 @@ export const ExcelEditor = forwardRef<EditorHandle, ExcelEditorProps>(function E
                               selectCell(Math.min(activeSheet.rowCount, r + 1), c, false);
                             }
                           }}
-                          className="h-full w-full bg-white text-xs text-slate-900 outline-none"
+                          style={{ fontSize: `${fontPx}px` }}
+                          className="h-full w-full bg-white text-slate-900 outline-none"
                         />
                       ) : (
                         cell?.display ?? ''

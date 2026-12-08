@@ -9,6 +9,8 @@ export interface OpenedDocument {
   size: number;
   /** Desktop Chromium File System Access handle for direct overwrite when available */
   fileHandle?: FileSystemFileHandle;
+  /** Android content:// URI when opened from external file manager / KakaoTalk */
+  sourceUri?: string;
 }
 
 export interface RecentDocumentMeta {

@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import { DOC_META, type DocKind } from '../types/document';
+import { tryWriteDirectToAndroidUri } from './nativeFileIntent';
 
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -36,15 +37,23 @@ export async function saveBytesToDevice(
   kind: DocKind,
   bytes: Uint8Array,
   fileHandle?: FileSystemFileHandle,
+  sourceUri?: string,
 ): Promise<{ message: string }> {
   const filename = ensureExtension(name, kind);
 
   if (Capacitor.isNativePlatform()) {
+    const b64 = uint8ToBase64(bytes);
+    if (sourceUri) {
+      const overwritten = await tryWriteDirectToAndroidUri(sourceUri, b64);
+      if (overwritten) {
+        return { message: `원본 파일(${filename})에 바로 저장되었습니다.` };
+      }
+    }
     const safeName = filename.replace(/[<>:"/\\|?*]/g, '_');
     const relPath = `AllPickOffice/${safeName}`;
     await Filesystem.writeFile({
       path: relPath,
-      data: uint8ToBase64(bytes),
+      data: b64,
       directory: Directory.Documents,
       recursive: true,
     });

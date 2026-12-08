@@ -71,6 +71,9 @@ jobs:
           RELEASE_STORE_PASSWORD: ${{ steps.signing.outputs.store_pass }}
           RELEASE_KEY_ALIAS: ${{ steps.signing.outputs.key_alias }}
           RELEASE_KEY_PASSWORD: ${{ steps.signing.outputs.key_pass }}
+          ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+          ADMOB_BANNER_ID: ${{ secrets.ADMOB_BANNER_ID }}
+          ADMOB_INTERSTITIAL_ID: ${{ secrets.ADMOB_INTERSTITIAL_ID }}
         run: |
           cd android
           chmod +x gradlew
@@ -81,7 +84,12 @@ jobs:
           BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           echo "Using build-tools: $BUILD_TOOLS_DIR"
           APK="android/app/build/outputs/apk/release/app-release.apk"
-          "$BUILD_TOOLS_DIR/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "MainActivity|com.allpick.office|FileProvider"
+          MANIFEST_DUMP=$("$BUILD_TOOLS_DIR/aapt2" dump xmltree "$APK" --file AndroidManifest.xml)
+          echo "$MANIFEST_DUMP" | grep -E "MainActivity|com.allpick.office|FileProvider|APPLICATION_ID"
+          if ! echo "$MANIFEST_DUMP" | grep -q "com.google.android.gms.ads.APPLICATION_ID"; then
+            echo "ERROR: AdMob APPLICATION_ID missing from built APK!"
+            exit 1
+          fi
           "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$APK"
           echo "RELEASE APK MANIFEST & SIGNATURE CHECK PASSED!"
 

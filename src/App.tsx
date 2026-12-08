@@ -40,6 +40,7 @@ import {
   listenExternalFiles,
   type IncomingExternalFile,
 } from './services/nativeFileIntent';
+import { notifyAdAction } from './services/nativeAds';
 import {
   createBlankDocument,
   createNewDocxBytes,
@@ -176,6 +177,7 @@ export default function App() {
     setActiveDoc(null);
     setIsDirty(false);
     refreshRecent();
+    notifyAdAction();
   }, [refreshRecent]);
 
   const requestBackToHome = useCallback(() => {
@@ -391,6 +393,8 @@ export default function App() {
       showToast(res.message);
       if (closeAfterSave) {
         closeToHome();
+      } else {
+        notifyAdAction();
       }
       return true;
     } catch (err) {

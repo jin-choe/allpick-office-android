@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
   Crown,
   FileSpreadsheet,
@@ -19,12 +20,19 @@ import {
   detectDocKind,
   DOC_META,
   formatBytes,
-  formatRelativeTime,
   type DocKind,
   type EditorHandle,
   type OpenedDocument,
   type RecentDocumentMeta,
 } from './types/document';
+import {
+  createTranslator,
+  detectInitialLanguage,
+  formatRelativeTimeLocalized,
+  persistLanguage,
+  SUPPORTED_LANGUAGES,
+  type LangCode,
+} from './i18n/translations';
 import {
   deleteDocumentFromDb,
   listRecentDocuments,
@@ -70,6 +78,8 @@ function DocIcon({ kind, className = 'h-5 w-5' }: { kind: DocKind; className?: s
 }
 
 export default function App() {
+  const [lang, setLang] = useState<LangCode>(() => detectInitialLanguage());
+  const [showLangModal, setShowLangModal] = useState(false);
   const [recentFiles, setRecentFiles] = useState<RecentDocumentMeta[]>([]);
   const [filterKind, setFilterKind] = useState<DocKind | 'all'>('all');
   const [activeDoc, setActiveDoc] = useState<OpenedDocument | null>(null);
@@ -86,6 +96,20 @@ export default function App() {
   });
   const [billingBusy, setBillingBusy] = useState(false);
 
+  const t = useMemo(() => createTranslator(lang), [lang]);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = lang;
+    }
+  }, [lang]);
+
+  const handleSelectLanguage = useCallback((nextLang: LangCode) => {
+    setLang(nextLang);
+    persistLanguage(nextLang);
+    setShowLangModal(false);
+  }, []);
+
   const editorRef = useRef<EditorHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -96,10 +120,14 @@ export default function App() {
   const isDirtyRef = useRef<boolean>(false);
   const showExitModalRef = useRef<boolean>(false);
   const showProModalRef = useRef<boolean>(false);
+  const showLangModalRef = useRef<boolean>(false);
+  const tRef = useRef(t);
   activeDocRef.current = activeDoc;
   isDirtyRef.current = isDirty;
   showExitModalRef.current = showExitModal;
   showProModalRef.current = showProModal;
+  showLangModalRef.current = showLangModal;
+  tRef.current = t;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -134,7 +162,7 @@ export default function App() {
   const openIncomingExternalFile = useCallback(
     async (incoming: IncomingExternalFile) => {
       if (!incoming.base64) return;
-      const filename = incoming.name || '문서';
+      const filename = incoming.name || tRef.current('defaultDocName');
       let kind = detectDocKind(filename);
       if (!kind && incoming.mimeType) {
         const m = incoming.mimeType.toLowerCase();
@@ -144,7 +172,7 @@ export default function App() {
         else if (m.includes('pdf')) kind = 'pdf';
       }
       if (!kind) {
-        showToast('지원하지 않는 파일 형식입니다. (.docx, .xlsx, .pptx, .pdf)');
+        showToast(tRef.current('toastUnsupportedFormat'));
         return;
       }
       const bytes = base64ToUint8(incoming.base64);
@@ -219,6 +247,10 @@ export default function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     const listenerPromise = CapApp.addListener('backButton', () => {
+      if (showLangModalRef.current) {
+        setShowLangModal(false);
+        return;
+      }
       if (showProModalRef.current) {
         setShowProModal(false);
         return;
@@ -237,7 +269,7 @@ export default function App() {
         CapApp.exitApp();
       } else {
         lastBackPressRef.current = now;
-        showToast('한 번 더 뒤로가기를 누르면 앱이 종료됩니다.');
+        showToast(tRef.current('toastBackToExit'));
       }
     });
 
@@ -257,7 +289,7 @@ export default function App() {
           multiple: false,
           types: [
             {
-              description: 'Office & PDF 파일',
+              description: t('filePickerDesc'),
               accept: {
                 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
@@ -270,7 +302,7 @@ export default function App() {
         const file = await handle.getFile();
         const kind = detectDocKind(file.name);
         if (!kind) {
-          showToast('지원하지 않는 파일 형식입니다. (.docx, .xlsx, .pptx, .pdf)');
+          showToast(t('toastUnsupportedFormat'));
           return;
         }
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -297,7 +329,7 @@ export default function App() {
     if (!file) return;
     const kind = detectDocKind(file.name);
     if (!kind) {
-      showToast('지원 형식: .docx, .xlsx, .pptx, .pdf');
+      showToast(t('toastSupportedFormats'));
       return;
     }
     const bytes = new Uint8Array(await file.arrayBuffer());
@@ -316,9 +348,9 @@ export default function App() {
       await showPreUseAd();
       const bytes = await createBlankDocument(kind);
       const defaultNames: Record<Exclude<DocKind, 'pdf'>, string> = {
-        docx: '새_문서.docx',
-        xlsx: '새_스프레드시트.xlsx',
-        pptx: '새_프레젠테이션.pptx',
+        docx: t('newDocFilename'),
+        xlsx: t('newSheetFilename'),
+        pptx: t('newSlideFilename'),
       };
       await openDocumentRecord({
         id: `doc-${Date.now()}`,
@@ -329,7 +361,7 @@ export default function App() {
         size: bytes.byteLength,
       });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '새 문서를 생성하지 못했습니다.');
+      showToast(err instanceof Error ? err.message : t('toastCreateFailed'));
     }
   };
 
@@ -340,16 +372,16 @@ export default function App() {
       let name: string;
       if (kind === 'docx') {
         bytes = await createNewDocxBytes(true);
-        name = '샘플_회의록.docx';
+        name = t('sampleDocFilename');
       } else if (kind === 'xlsx') {
         bytes = await createNewXlsxBytes(true);
-        name = '샘플_지출내역.xlsx';
+        name = t('sampleSheetFilename');
       } else if (kind === 'pptx') {
         bytes = await createNewPptxBytes(true);
-        name = '샘플_발표자료.pptx';
+        name = t('sampleSlideFilename');
       } else {
         bytes = await createSamplePdfBytes();
-        name = '샘플_안내문서.pdf';
+        name = t('samplePdfFilename');
       }
       await openDocumentRecord({
         id: `sample-${kind}-${Date.now()}`,
@@ -360,7 +392,7 @@ export default function App() {
         size: bytes.byteLength,
       });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '샘플 생성 중 오류가 발생했습니다.');
+      showToast(err instanceof Error ? err.message : t('toastSampleFailed'));
     }
   };
 
@@ -368,7 +400,7 @@ export default function App() {
     await showPreUseAd();
     const loaded = await loadDocumentFromDb(id);
     if (!loaded) {
-      showToast('파일을 찾을 수 없습니다.');
+      showToast(t('toastFileNotFound'));
       await refreshRecent();
       return;
     }
@@ -381,7 +413,7 @@ export default function App() {
     e.stopPropagation();
     await deleteDocumentFromDb(id);
     await refreshRecent();
-    showToast('최근 목록에서 삭제했습니다.');
+    showToast(t('toastDeletedRecent'));
   };
 
   const handleSaveDocument = async (closeAfterSave = false): Promise<boolean> => {
@@ -392,7 +424,7 @@ export default function App() {
         activeDoc.kind === 'pdf'
           ? activeDoc.data
           : await editorRef.current?.exportBytes();
-      if (!bytes) throw new Error('저장할 데이터를 생성하지 못했습니다.');
+      if (!bytes) throw new Error(t('toastSaveGenFailed'));
 
       const normalizedName = ensureExtension(activeDoc.name, activeDoc.kind);
       const updatedDoc: OpenedDocument = {
@@ -431,7 +463,7 @@ export default function App() {
       }
       return true;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '저장 중 오류가 발생했습니다.');
+      showToast(err instanceof Error ? err.message : t('toastSaveError'));
       return false;
     } finally {
       setSaving(false);
@@ -446,14 +478,14 @@ export default function App() {
         activeDoc.kind === 'pdf'
           ? activeDoc.data
           : await editorRef.current?.exportBytes();
-      if (!bytes) throw new Error('내보낼 데이터를 생성하지 못했습니다.');
+      if (!bytes) throw new Error(t('toastExportGenFailed'));
 
       const normalizedName = ensureExtension(activeDoc.name, activeDoc.kind);
       const res = await exportOrShareFile(normalizedName, activeDoc.kind, bytes);
       showToast(res.message);
       notifyAdAction();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '내보내기 중 오류가 발생했습니다.');
+      showToast(err instanceof Error ? err.message : t('toastExportError'));
     } finally {
       setSaving(false);
     }
@@ -476,7 +508,7 @@ export default function App() {
     try {
       const isAdFree = await restoreAdFreePurchases();
       await refreshBilling();
-      showToast(isAdFree ? '광고 제거 구독이 복원되었습니다!' : '복원할 활성 구독이 없습니다.');
+      showToast(isAdFree ? t('toastRestoreSuccess') : t('toastRestoreNone'));
       if (isAdFree) setShowProModal(false);
     } finally {
       setBillingBusy(false);
@@ -495,7 +527,7 @@ export default function App() {
         <header className="safe-top z-30 flex items-center gap-2 border-b border-slate-200 bg-white px-2.5 py-2 shadow-2xs">
           <button
             type="button"
-            title="홈으로"
+            title={t('backToHome')}
             onClick={requestBackToHome}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100"
           >
@@ -516,12 +548,12 @@ export default function App() {
                 setActiveDoc({ ...activeDoc, name: e.target.value });
                 if (meta.editable) setIsDirty(true);
               }}
-              aria-label="파일 이름"
+              aria-label={t('fileNameAria')}
               className="min-w-0 flex-1 truncate rounded px-1.5 py-1 text-sm font-semibold text-slate-900 outline-none focus:bg-slate-100"
             />
             {isDirty && (
               <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-700">
-                수정됨
+                {t('modifiedBadge')}
               </span>
             )}
           </div>
@@ -534,14 +566,14 @@ export default function App() {
               className="flex h-9 shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
             >
               <Save className="h-4 w-4" />
-              <span>{saving ? '저장 중' : '저장'}</span>
+              <span>{saving ? t('saving') : t('save')}</span>
             </button>
           )}
 
           <button
             type="button"
             disabled={saving}
-            title="다른 이름으로 저장 / 공유"
+            title={t('saveAsOrShare')}
             onClick={handleExportOrShare}
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
           >
@@ -567,9 +599,18 @@ export default function App() {
         {showExitModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
             <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl">
-              <h3 className="text-base font-extrabold text-slate-900">변경사항을 저장할까요?</h3>
+              <h3 className="text-base font-extrabold text-slate-900">{t('exitModalTitle')}</h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-                <b>{activeDoc.name}</b>에 저장하지 않은 수정 내용이 있습니다. 저장한 뒤 앱 홈으로 돌아갈 수 있습니다.
+                {(() => {
+                  const parts = t('exitModalBody').split('{name}');
+                  return (
+                    <>
+                      {parts[0]}
+                      <b>{activeDoc.name}</b>
+                      {parts[1] ?? ''}
+                    </>
+                  );
+                })()}
               </p>
               <div className="mt-5 flex flex-col gap-2">
                 <button
@@ -579,7 +620,7 @@ export default function App() {
                   className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-blue-600 py-3 text-sm font-bold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
                 >
                   <Save className="h-4 w-4" />
-                  {saving ? '저장 중...' : '저장 후 닫기'}
+                  {saving ? t('savingDots') : t('exitSaveAndClose')}
                 </button>
                 <button
                   type="button"
@@ -587,7 +628,7 @@ export default function App() {
                   onClick={closeToHome}
                   className="w-full rounded-xl bg-rose-50 py-2.5 text-sm font-semibold text-rose-600 hover:bg-rose-100"
                 >
-                  저장 안 함 (그냥 닫기)
+                  {t('exitDiscard')}
                 </button>
                 <button
                   type="button"
@@ -595,7 +636,7 @@ export default function App() {
                   onClick={() => setShowExitModal(false)}
                   className="w-full rounded-xl bg-slate-100 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-200"
                 >
-                  계속 편집
+                  {t('exitContinue')}
                 </button>
               </div>
             </div>
@@ -626,34 +667,40 @@ export default function App() {
       {/* App Header */}
       <header className="safe-top bg-gradient-to-br from-blue-700 via-blue-800 to-indigo-900 px-5 pt-5 pb-7 text-white shadow-md">
         <div className="mx-auto max-w-2xl">
-          <div className="flex items-center justify-between">
-            <div>
-              <h1 className="text-xl font-extrabold tracking-tight">AllPick Office</h1>
-              <p className="mt-0.5 text-xs text-blue-100">
-                Word · Excel · PowerPoint 편집 & PDF 뷰어
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <h1 className="shrink-0 text-xl font-extrabold tracking-tight">AllPick Office</h1>
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowLangModal(true)}
+                aria-label={t('languagePickerTitle')}
+                title={t('languagePickerTitle')}
+                className="flex items-center gap-1 rounded-full bg-white/15 px-2 py-1 text-[11px] font-semibold text-white backdrop-blur-xs transition hover:bg-white/25 active:scale-95"
+              >
+                <span aria-hidden="true">🌐</span>
+                <span className="uppercase">{lang}</span>
+              </button>
               <button
                 type="button"
                 onClick={async () => {
                   await refreshBilling();
                   setShowProModal(true);
                 }}
-                className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold shadow-xs transition active:scale-95 ${
+                className={`flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold shadow-xs transition active:scale-95 ${
                   billingStatus.isAdFree
                     ? 'bg-emerald-400/25 text-emerald-100 ring-1 ring-emerald-300/50'
                     : 'bg-amber-400 text-slate-950 hover:bg-amber-300'
                 }`}
               >
                 <Crown className="h-3.5 w-3.5" />
-                <span>{billingStatus.isAdFree ? 'PRO 적용중' : '광고 없애기'}</span>
+                <span>{billingStatus.isAdFree ? t('proActive') : t('removeAds')}</span>
               </button>
-              <span className="rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-semibold backdrop-blur-xs">
-                100% 오프라인
+              <span className="whitespace-nowrap rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-semibold backdrop-blur-xs">
+                {t('offlineBadge')}
               </span>
             </div>
           </div>
+          <p className="mt-1 text-xs text-blue-100">{t('headerSubtitle')}</p>
 
           {/* Primary Open File CTA */}
           <button
@@ -662,11 +709,9 @@ export default function App() {
             className="mt-5 flex w-full items-center justify-center gap-2.5 rounded-2xl bg-white px-5 py-3.5 text-sm font-bold text-blue-800 shadow-lg transition hover:bg-blue-50 active:scale-[0.99]"
           >
             <FolderOpen className="h-5 w-5 text-blue-600" />
-            <span>오피스 / PDF 파일 열기</span>
+            <span>{t('openFileCta')}</span>
           </button>
-          <p className="mt-2 text-center text-[11px] text-blue-200">
-            .docx · .xlsx · .pptx 열기/수정/다시 저장 · .pdf 뷰어 지원
-          </p>
+          <p className="mt-2 text-center text-[11px] text-blue-200">{t('openFileHint')}</p>
         </div>
       </header>
 
@@ -676,14 +721,14 @@ export default function App() {
           {/* Create New Document Cards */}
           <section>
             <h2 className="mb-2.5 text-xs font-bold tracking-wide text-slate-500">
-              새 오피스 파일 만들기
+              {t('createNewSection')}
             </h2>
             <div className="grid grid-cols-3 gap-2.5">
               {(
                 [
-                  { kind: 'docx', title: 'Word', sub: '문서 작성', bg: 'bg-blue-50 text-blue-700 border-blue-200' },
-                  { kind: 'xlsx', title: 'Excel', sub: '표·수식', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-                  { kind: 'pptx', title: 'PowerPoint', sub: '슬라이드', bg: 'bg-orange-50 text-orange-700 border-orange-200' },
+                  { kind: 'docx', title: 'Word', sub: t('wordSub'), bg: 'bg-blue-50 text-blue-700 border-blue-200' },
+                  { kind: 'xlsx', title: 'Excel', sub: t('excelSub'), bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+                  { kind: 'pptx', title: 'PowerPoint', sub: t('pptSub'), bg: 'bg-orange-50 text-orange-700 border-orange-200' },
                 ] as const
               ).map((item) => (
                 <button
@@ -704,15 +749,15 @@ export default function App() {
           <section className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-2xs">
             <div className="mb-2.5 flex items-center gap-1.5 text-xs font-bold text-slate-700">
               <Sparkles className="h-4 w-4 text-amber-500" />
-              <span>샘플 파일로 바로 테스트하기</span>
+              <span>{t('sampleSectionTitle')}</span>
             </div>
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {(
                 [
-                  { kind: 'docx', label: '샘플 Word' },
-                  { kind: 'xlsx', label: '샘플 Excel' },
-                  { kind: 'pptx', label: '샘플 PPT' },
-                  { kind: 'pdf', label: '샘플 PDF' },
+                  { kind: 'docx', label: t('sampleWord') },
+                  { kind: 'xlsx', label: t('sampleExcel') },
+                  { kind: 'pptx', label: t('samplePpt') },
+                  { kind: 'pdf', label: t('samplePdf') },
                 ] as const
               ).map((s) => (
                 <button
@@ -732,7 +777,7 @@ export default function App() {
           <section>
             <div className="mb-2.5 flex items-center justify-between gap-2">
               <h2 className="text-xs font-bold tracking-wide text-slate-500">
-                최근 파일 ({filteredRecents.length})
+                {t('recentFilesTitle', { count: filteredRecents.length })}
               </h2>
               <div className="flex items-center gap-1">
                 {(['all', 'docx', 'xlsx', 'pptx', 'pdf'] as const).map((k) => (
@@ -746,7 +791,7 @@ export default function App() {
                         : 'bg-slate-200/70 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    {k === 'all' ? '전체' : k.toUpperCase()}
+                    {k === 'all' ? t('filterAll') : k.toUpperCase()}
                   </button>
                 ))}
               </div>
@@ -754,10 +799,8 @@ export default function App() {
 
             {filteredRecents.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-slate-300 bg-white px-4 py-10 text-center">
-                <p className="text-sm font-semibold text-slate-600">최근 열어본 파일이 없습니다</p>
-                <p className="mt-1 text-xs text-slate-400">
-                  위에서 기기 파일을 열거나 샘플 파일로 바로 체험해 보세요.
-                </p>
+                <p className="text-sm font-semibold text-slate-600">{t('emptyRecentTitle')}</p>
+                <p className="mt-1 text-xs text-slate-400">{t('emptyRecentSubtitle')}</p>
               </div>
             ) : (
               <div className="space-y-2">
@@ -778,12 +821,12 @@ export default function App() {
                         <p className="truncate text-sm font-semibold text-slate-900">{item.name}</p>
                         <p className="mt-0.5 text-[11px] text-slate-500">
                           {meta.shortLabel} · {formatBytes(item.size)} ·{' '}
-                          {formatRelativeTime(item.updatedAt)}
+                          {formatRelativeTimeLocalized(item.updatedAt, lang)}
                         </p>
                       </div>
                       <button
                         type="button"
-                        title="목록에서 삭제"
+                        title={t('deleteFromList')}
                         onClick={(e) => handleDeleteRecent(e, item.id)}
                         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                       >
@@ -798,6 +841,73 @@ export default function App() {
         </div>
       </main>
 
+      {showLangModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs"
+          onClick={() => setShowLangModal(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 text-lg">
+                  🌐
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900">
+                    {t('languagePickerTitle')}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">{t('languagePickerSubtitle')}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLangModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              {SUPPORTED_LANGUAGES.map((opt) => {
+                const selected = opt.code === lang;
+                return (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    onClick={() => handleSelectLanguage(opt.code)}
+                    className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition ${
+                      selected
+                        ? 'border-blue-600 bg-blue-50 text-blue-800 shadow-2xs'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-bold">{opt.nativeName}</p>
+                      <p className="truncate text-[10px] opacity-70">{opt.englishName}</p>
+                    </div>
+                    {selected && <Check className="h-4 w-4 shrink-0 text-blue-600" />}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-4 flex justify-end border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                onClick={() => setShowLangModal(false)}
+                className="rounded-lg bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+              >
+                {t('close')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showProModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-xs">
           <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl">
@@ -807,8 +917,8 @@ export default function App() {
                   <Crown className="h-5 w-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-extrabold text-slate-900">광고 없애기 (Allpick PRO)</h3>
-                  <p className="text-[11px] text-slate-500">배너 · 사용 전/후 전면 광고 완전 제거</p>
+                  <h3 className="text-base font-extrabold text-slate-900">{t('proModalTitle')}</h3>
+                  <p className="text-[11px] text-slate-500">{t('proModalSubtitle')}</p>
                 </div>
               </div>
               <button
@@ -822,8 +932,8 @@ export default function App() {
 
             {billingStatus.isAdFree ? (
               <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-center">
-                <p className="text-sm font-bold text-emerald-700">✅ 광고 제거 구독이 적용 중입니다</p>
-                <p className="mt-1 text-xs text-emerald-600">모든 광고 없이 쾌적하게 이용하실 수 있습니다.</p>
+                <p className="text-sm font-bold text-emerald-700">{t('proActiveTitle')}</p>
+                <p className="mt-1 text-xs text-emerald-600">{t('proActiveBody')}</p>
               </div>
             ) : (
               <div className="mt-4 space-y-2.5">
@@ -831,16 +941,18 @@ export default function App() {
                   type="button"
                   disabled={billingBusy}
                   onClick={() => handleSubscribe('yearly')}
-                  className="relative flex w-full items-center justify-between rounded-2xl border-2 border-blue-600 bg-blue-50/70 p-3.5 text-left transition hover:bg-blue-50 disabled:opacity-60"
+                  className="relative flex w-full items-center justify-between gap-2 rounded-2xl border-2 border-blue-600 bg-blue-50/70 p-3.5 text-left transition hover:bg-blue-50 disabled:opacity-60"
                 >
-                  <div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-sm font-extrabold text-slate-900">1년 구독</span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-extrabold text-slate-900">
+                        {t('proYearlyTitle')}
+                      </span>
                       <span className="rounded-full bg-blue-600 px-2 py-0.5 text-[10px] font-bold text-white">
-                        50% 할인 · BEST
+                        {t('proYearlyBadge')}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-[11px] text-slate-600">월 ₩2,500 수준 · 언제든 해지 가능</p>
+                    <p className="mt-0.5 text-[11px] text-slate-600">{t('proYearlySub')}</p>
                   </div>
                   <span className="shrink-0 text-sm font-extrabold text-blue-700">
                     {billingStatus.yearlyPrice}
@@ -851,11 +963,13 @@ export default function App() {
                   type="button"
                   disabled={billingBusy}
                   onClick={() => handleSubscribe('monthly')}
-                  className="flex w-full items-center justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-left transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-60"
+                  className="flex w-full items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-3.5 text-left transition hover:border-slate-300 hover:bg-slate-50 disabled:opacity-60"
                 >
-                  <div>
-                    <span className="text-sm font-bold text-slate-900">월간 구독</span>
-                    <p className="mt-0.5 text-[11px] text-slate-500">매월 자동 갱신 · 언제든 해지 가능</p>
+                  <div className="min-w-0">
+                    <span className="text-sm font-bold text-slate-900">
+                      {t('proMonthlyTitle')}
+                    </span>
+                    <p className="mt-0.5 text-[11px] text-slate-500">{t('proMonthlySub')}</p>
                   </div>
                   <span className="shrink-0 text-sm font-bold text-slate-800">
                     {billingStatus.monthlyPrice}
@@ -871,14 +985,14 @@ export default function App() {
                 onClick={handleRestorePurchases}
                 className="rounded-lg px-3 py-2 text-xs font-semibold text-blue-600 hover:bg-blue-50 disabled:opacity-50"
               >
-                구독 복원
+                {t('proRestore')}
               </button>
               <button
                 type="button"
                 onClick={() => setShowProModal(false)}
                 className="rounded-lg bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200"
               >
-                닫기
+                {t('close')}
               </button>
             </div>
           </div>

@@ -158,7 +158,8 @@ public final class AdFreeBillingManager {
         QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
             .setProductList(Collections.singletonList(product))
             .build();
-        billingClient.queryProductDetailsAsync(params, (billingResult, productDetailsList) -> {
+        billingClient.queryProductDetailsAsync(params, (billingResult, queryResult) -> {
+            List<ProductDetails> productDetailsList = queryResult != null ? queryResult.getProductDetailsList() : null;
             if (billingResult.getResponseCode() != BillingClient.BillingResponseCode.OK || productDetailsList == null) {
                 return;
             }

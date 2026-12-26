@@ -33,6 +33,8 @@ public class AdMobBridgePlugin extends Plugin {
         boolean isAdFree = getContext() != null && AdFreeBillingManager.isAdFree(getContext());
         res.put("isAdFree", isAdFree);
         res.put("productId", AdFreeBillingManager.PRODUCT_ID_AD_FREE);
+        res.put("monthlyPriceRaw", AdFreeBillingManager.getMonthlyPriceRaw());
+        res.put("yearlyPriceRaw", AdFreeBillingManager.getYearlyPriceRaw());
         res.put("monthlyPrice", AdFreeBillingManager.getMonthlyPriceLabel());
         res.put("yearlyPrice", AdFreeBillingManager.getYearlyPriceLabel());
         call.resolve(res);
@@ -44,14 +46,16 @@ public class AdMobBridgePlugin extends Plugin {
         if (!(getActivity() instanceof MainActivity)) {
             JSObject res = new JSObject();
             res.put("ok", false);
-            res.put("message", "Android 앱에서만 Google Play 구독을 진행할 수 있습니다.");
+            res.put("code", "android_only");
+            res.put("message", "Google Play subscriptions are available in the Android app.");
             call.resolve(res);
             return;
         }
         final MainActivity activity = (MainActivity) getActivity();
-        activity.runOnUiThread(() -> AdFreeBillingManager.launchSubscription(activity, plan, (ok, message) -> {
+        activity.runOnUiThread(() -> AdFreeBillingManager.launchSubscription(activity, plan, (ok, code, message) -> {
             JSObject res = new JSObject();
             res.put("ok", ok);
+            res.put("code", code);
             res.put("message", message);
             res.put("isAdFree", AdFreeBillingManager.isAdFree(activity));
             call.resolve(res);

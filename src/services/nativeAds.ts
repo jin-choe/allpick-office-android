@@ -1,14 +1,24 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
+export type BillingMessageCode =
+  | 'android_only'
+  | 'connecting'
+  | 'not_ready'
+  | 'opened'
+  | 'launch_failed';
+
 export interface BillingStatus {
   isAdFree: boolean;
   productId: string;
+  monthlyPriceRaw?: string;
+  yearlyPriceRaw?: string;
   monthlyPrice: string;
   yearlyPrice: string;
 }
 
 export interface PurchaseResult {
   ok: boolean;
+  code?: BillingMessageCode;
   message: string;
   isAdFree?: boolean;
 }
@@ -26,8 +36,10 @@ const AdMobBridge = registerPlugin<AdMobBridgePlugin>('AdMobBridge');
 const DEFAULT_BILLING_STATUS: BillingStatus = {
   isAdFree: false,
   productId: 'allpick_ad_free',
-  monthlyPrice: '₩5,000 / 월',
-  yearlyPrice: '₩30,000 / 년',
+  monthlyPriceRaw: '',
+  yearlyPriceRaw: '',
+  monthlyPrice: '',
+  yearlyPrice: '',
 };
 
 /**
@@ -67,7 +79,8 @@ export async function purchaseAdFree(plan: 'monthly' | 'yearly'): Promise<Purcha
   if (!Capacitor.isNativePlatform()) {
     return {
       ok: false,
-      message: 'Android 앱에서 Google Play 정기결제로 구독할 수 있습니다.',
+      code: 'android_only',
+      message: 'Google Play subscriptions are available in the Android app.',
     };
   }
   try {
@@ -75,7 +88,8 @@ export async function purchaseAdFree(plan: 'monthly' | 'yearly'): Promise<Purcha
   } catch {
     return {
       ok: false,
-      message: 'Google Play 구독 상품을 준비 중입니다. 잠시 후 다시 시도해 주세요.',
+      code: 'not_ready',
+      message: 'Preparing Google Play subscription plans. Please try again in a moment.',
     };
   }
 }

@@ -41,8 +41,10 @@ public final class AdFreeBillingManager {
     private static volatile ProductDetails cachedProductDetails;
     private static volatile String monthlyOfferToken;
     private static volatile String yearlyOfferToken;
-    private static volatile String monthlyPriceLabel = "₩5,000 / 월";
-    private static volatile String yearlyPriceLabel = "₩30,000 / 년";
+    private static volatile String monthlyPriceRaw = "";
+    private static volatile String yearlyPriceRaw = "";
+    private static volatile String monthlyPriceLabel = "$3.79 / mo";
+    private static volatile String yearlyPriceLabel = "$22.99 / yr";
     private static volatile boolean isConnecting = false;
 
     public interface AdFreeListener {
@@ -54,7 +56,7 @@ public final class AdFreeBillingManager {
     }
 
     public interface MessageCallback {
-        void onResult(boolean ok, String message);
+        void onResult(boolean ok, String code, String message);
     }
 
     private AdFreeBillingManager() {}
@@ -109,6 +111,14 @@ public final class AdFreeBillingManager {
 
     public static void removeListener(@NonNull AdFreeListener listener) {
         listeners.remove(listener);
+    }
+
+    public static String getMonthlyPriceRaw() {
+        return monthlyPriceRaw;
+    }
+
+    public static String getYearlyPriceRaw() {
+        return yearlyPriceRaw;
     }
 
     public static String getMonthlyPriceLabel() {
@@ -174,12 +184,14 @@ public final class AdFreeBillingManager {
                     if (BASE_PLAN_MONTHLY.equals(offer.getBasePlanId())) {
                         monthlyOfferToken = offer.getOfferToken();
                         if (formatted != null && !formatted.isEmpty()) {
-                            monthlyPriceLabel = formatted + " / 월";
+                            monthlyPriceRaw = formatted;
+                            monthlyPriceLabel = formatted;
                         }
                     } else if (BASE_PLAN_YEARLY.equals(offer.getBasePlanId())) {
                         yearlyOfferToken = offer.getOfferToken();
                         if (formatted != null && !formatted.isEmpty()) {
-                            yearlyPriceLabel = formatted + " / 년";
+                            yearlyPriceRaw = formatted;
+                            yearlyPriceLabel = formatted;
                         }
                     }
                 }
@@ -236,14 +248,14 @@ public final class AdFreeBillingManager {
         init(activity);
         if (billingClient == null || !billingClient.isReady()) {
             ensureConnected(null);
-            mainHandler.post(() -> callback.onResult(false, "Google Play 결제에 연결 중입니다. 잠시 후 다시 시도해 주세요."));
+            mainHandler.post(() -> callback.onResult(false, "connecting", "Connecting to Google Play Billing. Please try again in a moment."));
             return;
         }
         ProductDetails details = cachedProductDetails;
         String offerToken = BASE_PLAN_YEARLY.equals(basePlanId) ? yearlyOfferToken : monthlyOfferToken;
         if (details == null || offerToken == null || offerToken.isEmpty()) {
             queryProductDetails();
-            mainHandler.post(() -> callback.onResult(false, "Google Play 구독 상품을 준비 중입니다. 잠시 후 다시 시도해 주세요."));
+            mainHandler.post(() -> callback.onResult(false, "not_ready", "Preparing Google Play subscription plans. Please try again in a moment."));
             return;
         }
         BillingFlowParams.ProductDetailsParams productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
@@ -255,9 +267,9 @@ public final class AdFreeBillingManager {
             .build();
         BillingResult result = billingClient.launchBillingFlow(activity, flowParams);
         if (result.getResponseCode() == BillingClient.BillingResponseCode.OK) {
-            mainHandler.post(() -> callback.onResult(true, "구독 결제 화면을 열었습니다."));
+            mainHandler.post(() -> callback.onResult(true, "opened", "Opened Google Play checkout."));
         } else {
-            mainHandler.post(() -> callback.onResult(false, "결제 창을 열지 못했습니다. (" + result.getResponseCode() + ")"));
+            mainHandler.post(() -> callback.onResult(false, "launch_failed", "Could not open Google Play checkout. (" + result.getResponseCode() + ")"));
         }
     }
 }

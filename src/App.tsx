@@ -91,12 +91,24 @@ export default function App() {
   const [billingStatus, setBillingStatus] = useState<BillingStatus>({
     isAdFree: false,
     productId: 'allpick_ad_free',
-    monthlyPrice: '₩5,000 / 월',
-    yearlyPrice: '₩30,000 / 년',
+    monthlyPriceRaw: '',
+    yearlyPriceRaw: '',
+    monthlyPrice: '',
+    yearlyPrice: '',
   });
   const [billingBusy, setBillingBusy] = useState(false);
 
   const t = useMemo(() => createTranslator(lang), [lang]);
+
+  const localizedMonthlyPrice = useMemo(() => {
+    const raw = billingStatus.monthlyPriceRaw?.trim();
+    return raw ? t('proPriceMonthlyFmt', { price: raw }) : t('proPriceMonthlyFallback');
+  }, [billingStatus.monthlyPriceRaw, t]);
+
+  const localizedYearlyPrice = useMemo(() => {
+    const raw = billingStatus.yearlyPriceRaw?.trim();
+    return raw ? t('proPriceYearlyFmt', { price: raw }) : t('proPriceYearlyFallback');
+  }, [billingStatus.yearlyPriceRaw, t]);
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -495,7 +507,19 @@ export default function App() {
     setBillingBusy(true);
     try {
       const res = await purchaseAdFree(plan);
-      if (res.message) showToast(res.message);
+      const localizedMsg =
+        res.code === 'android_only'
+          ? t('toastBillingAndroidOnly')
+          : res.code === 'connecting'
+            ? t('toastBillingConnecting')
+            : res.code === 'not_ready'
+              ? t('toastBillingNotReady')
+              : res.code === 'opened'
+                ? t('toastBillingOpened')
+                : res.code === 'launch_failed'
+                  ? t('toastBillingFailed')
+                  : res.message;
+      if (localizedMsg) showToast(localizedMsg);
       await refreshBilling();
       if (res.isAdFree) setShowProModal(false);
     } finally {
@@ -955,7 +979,7 @@ export default function App() {
                     <p className="mt-0.5 text-[11px] text-slate-600">{t('proYearlySub')}</p>
                   </div>
                   <span className="shrink-0 text-sm font-extrabold text-blue-700">
-                    {billingStatus.yearlyPrice}
+                    {localizedYearlyPrice}
                   </span>
                 </button>
 
@@ -972,7 +996,7 @@ export default function App() {
                     <p className="mt-0.5 text-[11px] text-slate-500">{t('proMonthlySub')}</p>
                   </div>
                   <span className="shrink-0 text-sm font-bold text-slate-800">
-                    {billingStatus.monthlyPrice}
+                    {localizedMonthlyPrice}
                   </span>
                 </button>
               </div>

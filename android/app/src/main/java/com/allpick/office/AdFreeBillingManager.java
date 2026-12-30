@@ -38,8 +38,22 @@ public final class AdFreeBillingManager {
     private static final long[] ACK_RETRY_DELAYS_MS = new long[] { 1_500L, 4_000L, 9_000L };
     private static final long PURCHASE_IN_FLIGHT_TIMEOUT_MS = 15_000L;
 
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
     private static final Object connectionLock = new Object();
+
+    private static Handler getMainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            synchronized (AdFreeBillingManager.class) {
+                h = mainHandler;
+                if (h == null) {
+                    h = new Handler(Looper.getMainLooper());
+                    mainHandler = h;
+                }
+            }
+        }
+        return h;
+    }
     private static final List<ReadyCallback> pendingConnectCallbacks = new ArrayList<>();
     private static final CopyOnWriteArrayList<AdFreeListener> listeners = new CopyOnWriteArrayList<>();
     private static final CopyOnWriteArrayList<BillingEventListener> eventListeners = new CopyOnWriteArrayList<>();
@@ -249,7 +263,7 @@ public final class AdFreeBillingManager {
 
     private static void clearPurchaseInFlight() {
         purchaseInFlight = false;
-        mainHandler.removeCallbacks(purchaseInFlightResetRunnable);
+        getMainHandler().removeCallbacks(purchaseInFlightResetRunnable);
     }
 
     public static boolean isAdFree(@NonNull Context context) {
@@ -265,7 +279,7 @@ public final class AdFreeBillingManager {
         boolean prev = prefs.getBoolean(KEY_IS_AD_FREE, false);
         prefs.edit().putBoolean(KEY_IS_AD_FREE, adFree).apply();
         if (prev != adFree) {
-            mainHandler.post(() -> {
+            getMainHandler().post(() -> {
                 for (AdFreeListener listener : listeners) {
                     try {
                         listener.onAdFreeChanged(adFree);
@@ -282,7 +296,7 @@ public final class AdFreeBillingManager {
     private static void emitBillingEvent(boolean isAdFree, @NonNull String eventCode) {
         final String mRaw = monthlyPriceRaw != null ? monthlyPriceRaw : "";
         final String yRaw = yearlyPriceRaw != null ? yearlyPriceRaw : "";
-        mainHandler.post(() -> {
+        getMainHandler().post(() -> {
             for (BillingEventListener listener : eventListeners) {
                 try {
                     listener.onBillingEvent(isAdFree, eventCode, mRaw, yRaw);
@@ -445,7 +459,7 @@ public final class AdFreeBillingManager {
                     queryActivePurchases(callback);
                 } else if (callback != null) {
                     boolean cached = ctx != null && isAdFree(ctx);
-                    mainHandler.post(() -> callback.onResult(cached));
+                    getMainHandler().post(() -> callback.onResult(cached));
                 }
             });
             return;
@@ -459,7 +473,7 @@ public final class AdFreeBillingManager {
         if (client == null || !client.isReady()) {
             if (callback != null) {
                 boolean cached = ctx != null && isAdFree(ctx);
-                mainHandler.post(() -> callback.onResult(cached));
+                getMainHandler().post(() -> callback.onResult(cached));
             }
             return;
         }
@@ -479,13 +493,13 @@ public final class AdFreeBillingManager {
                 boolean next = resolveQueriedAdFreeState(billingResult.getResponseCode(), prev, eval);
                 setAdFree(next, "synced", false);
                 if (callback != null) {
-                    mainHandler.post(() -> callback.onResult(next));
+                    getMainHandler().post(() -> callback.onResult(next));
                 }
             });
         } catch (Throwable ignored) {
             if (callback != null) {
                 boolean cached = ctx != null && isAdFree(ctx);
-                mainHandler.post(() -> callback.onResult(cached));
+                getMainHandler().post(() -> callback.onResult(cached));
             }
         }
     }
@@ -525,7 +539,7 @@ public final class AdFreeBillingManager {
         BillingClient client = billingClient;
         if (client == null || !client.isReady()) {
             if (attempt < ACK_RETRY_DELAYS_MS.length) {
-                mainHandler.postDelayed(
+                getMainHandler().postDelayed(
                     () -> ensureConnected(connected -> {
                         if (connected) acknowledgeTokenWithRetry(purchaseToken, attempt + 1);
                     }),
@@ -541,7 +555,7 @@ public final class AdFreeBillingManager {
             client.acknowledgePurchase(ackParams, result -> {
                 if (result.getResponseCode() != BillingClient.BillingResponseCode.OK
                     && attempt < ACK_RETRY_DELAYS_MS.length) {
-                    mainHandler.postDelayed(
+                    getMainHandler().postDelayed(
                         () -> acknowledgeTokenWithRetry(purchaseToken, attempt + 1),
                         ACK_RETRY_DELAYS_MS[attempt]
                     );
@@ -549,7 +563,7 @@ public final class AdFreeBillingManager {
             });
         } catch (Throwable ignored) {
             if (attempt < ACK_RETRY_DELAYS_MS.length) {
-                mainHandler.postDelayed(
+                getMainHandler().postDelayed(
                     () -> acknowledgeTokenWithRetry(purchaseToken, attempt + 1),
                     ACK_RETRY_DELAYS_MS[attempt]
                 );
@@ -564,24 +578,24 @@ public final class AdFreeBillingManager {
     ) {
         init(activity);
         if (isAdFree(activity)) {
-            mainHandler.post(() -> callback.onResult(true, "already_owned", "Ad-Free PRO is already active."));
+            getMainHandler().post(() -> callback.onResult(true, "already_owned", "Ad-Free PRO is already active."));
             return;
         }
         if (purchaseInFlight) {
-            mainHandler.post(() -> callback.onResult(false, "connecting", "Google Play checkout is already opening."));
+            getMainHandler().post(() -> callback.onResult(false, "connecting", "Google Play checkout is already opening."));
             return;
         }
         BillingClient client = billingClient;
         if (client == null || !client.isReady()) {
             ensureConnected(null);
-            mainHandler.post(() -> callback.onResult(false, "connecting", "Connecting to Google Play Billing. Please try again in a moment."));
+            getMainHandler().post(() -> callback.onResult(false, "connecting", "Connecting to Google Play Billing. Please try again in a moment."));
             return;
         }
         ProductDetails details = cachedProductDetails;
         String offerToken = BASE_PLAN_YEARLY.equals(basePlanId) ? yearlyOfferToken : monthlyOfferToken;
         if (details == null || offerToken == null || offerToken.isEmpty()) {
             queryProductDetails();
-            mainHandler.post(() -> callback.onResult(false, "not_ready", "Preparing Google Play subscription plans. Please try again in a moment."));
+            getMainHandler().post(() -> callback.onResult(false, "not_ready", "Preparing Google Play subscription plans. Please try again in a moment."));
             return;
         }
         BillingFlowParams.ProductDetailsParams productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
@@ -593,28 +607,28 @@ public final class AdFreeBillingManager {
             .build();
 
         purchaseInFlight = true;
-        mainHandler.removeCallbacks(purchaseInFlightResetRunnable);
-        mainHandler.postDelayed(purchaseInFlightResetRunnable, PURCHASE_IN_FLIGHT_TIMEOUT_MS);
+        getMainHandler().removeCallbacks(purchaseInFlightResetRunnable);
+        getMainHandler().postDelayed(purchaseInFlightResetRunnable, PURCHASE_IN_FLIGHT_TIMEOUT_MS);
 
         try {
             BillingResult result = client.launchBillingFlow(activity, flowParams);
             int code = result.getResponseCode();
             if (code == BillingClient.BillingResponseCode.OK) {
-                mainHandler.post(() -> callback.onResult(true, "opened", "Opened Google Play checkout."));
+                getMainHandler().post(() -> callback.onResult(true, "opened", "Opened Google Play checkout."));
             } else if (code == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED) {
                 clearPurchaseInFlight();
                 refreshPurchases(isAdFree -> emitBillingEvent(isAdFree, "already_owned"));
-                mainHandler.post(() -> callback.onResult(true, "already_owned", "Ad-Free PRO is already active."));
+                getMainHandler().post(() -> callback.onResult(true, "already_owned", "Ad-Free PRO is already active."));
             } else if (code == BillingClient.BillingResponseCode.USER_CANCELED) {
                 clearPurchaseInFlight();
-                mainHandler.post(() -> callback.onResult(false, "canceled", ""));
+                getMainHandler().post(() -> callback.onResult(false, "canceled", ""));
             } else {
                 clearPurchaseInFlight();
-                mainHandler.post(() -> callback.onResult(false, "launch_failed", "Could not open Google Play checkout. (" + code + ")"));
+                getMainHandler().post(() -> callback.onResult(false, "launch_failed", "Could not open Google Play checkout. (" + code + ")"));
             }
         } catch (Throwable t) {
             clearPurchaseInFlight();
-            mainHandler.post(() -> callback.onResult(false, "launch_failed", "Could not open Google Play checkout."));
+            getMainHandler().post(() -> callback.onResult(false, "launch_failed", "Could not open Google Play checkout."));
         }
     }
 

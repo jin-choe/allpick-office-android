@@ -20,11 +20,47 @@ public class AdMobBridgePlugin extends Plugin {
 
     @PluginMethod
     public void notifyAction(PluginCall call) {
+        boolean recordSuccess = Boolean.TRUE.equals(call.getBoolean("recordSuccess", false));
         if (getActivity() instanceof MainActivity) {
             final MainActivity activity = (MainActivity) getActivity();
-            activity.runOnUiThread(activity::maybeShowPoliteInterstitial);
+            activity.runOnUiThread(() -> activity.maybeShowPoliteInterstitial(() -> {
+                if (recordSuccess) {
+                    AppFeedbackHelper.recordSuccessAndMaybePrompt(activity);
+                }
+            }));
         }
         call.resolve();
+    }
+
+    @PluginMethod
+    public void openBugReport(PluginCall call) {
+        String subjectSuffix = call.getString("subjectSuffix", "Bug Report / Feedback");
+        String bodyHint = call.getString("bodyHint", "Please describe the issue or feedback below:");
+        String chooserTitle = call.getString("chooserTitle", "Report a Bug / Feedback");
+        String noEmailMsg = call.getString("noEmailMsg", "No email app found. Support email copied: " + AppFeedbackHelper.SUPPORT_EMAIL);
+        if (!(getActivity() instanceof MainActivity)) {
+            JSObject res = new JSObject();
+            res.put("opened", false);
+            res.put("copiedFallback", false);
+            call.resolve(res);
+            return;
+        }
+        final MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(() -> {
+            String appName = activity.getString(R.string.app_name);
+            boolean opened = AppFeedbackHelper.openBugReportEmail(
+                activity,
+                appName,
+                subjectSuffix,
+                bodyHint,
+                chooserTitle,
+                noEmailMsg
+            );
+            JSObject res = new JSObject();
+            res.put("opened", opened);
+            res.put("copiedFallback", !opened);
+            call.resolve(res);
+        });
     }
 
     @PluginMethod

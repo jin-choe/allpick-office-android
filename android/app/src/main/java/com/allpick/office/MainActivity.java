@@ -13,6 +13,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -282,16 +283,34 @@ public class MainActivity extends BridgeActivity {
      * Post-use interstitial: shows after save/export/close once the 45-second policy-safe cooldown has passed.
      */
     public void maybeShowPoliteInterstitial() {
-        if (AdFreeBillingManager.isAdFree(this) || isFinishing() || isDestroyed()) return;
+        maybeShowPoliteInterstitial(null);
+    }
+
+    /**
+     * Post-use interstitial with completion callback so Play In-App Review runs cleanly
+     * only after any interstitial closes (or immediately if no ad is shown).
+     */
+    public void maybeShowPoliteInterstitial(@Nullable Runnable onAfterAd) {
+        Runnable runAfter = () -> {
+            if (onAfterAd != null && !isFinishing() && !isDestroyed()) {
+                onAfterAd.run();
+            }
+        };
+        if (AdFreeBillingManager.isAdFree(this) || isFinishing() || isDestroyed()) {
+            runAfter.run();
+            return;
+        }
         long now = SystemClock.elapsedRealtime();
         if (lastInterstitialShownElapsedMs != 0L && (now - lastInterstitialShownElapsedMs) < POST_USE_COOLDOWN_MS) {
             preloadInterstitial();
+            runAfter.run();
             return;
         }
         if (interstitialAd != null) {
-            showLoadedInterstitialNow(() -> {});
+            showLoadedInterstitialNow(runAfter);
         } else {
             preloadInterstitial();
+            runAfter.run();
         }
     }
 

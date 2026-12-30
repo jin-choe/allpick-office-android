@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  MessageSquare,
   Presentation,
   Save,
   Share2,
@@ -53,9 +54,11 @@ import {
 import {
   getBillingStatus,
   notifyAdAction,
+  openNativeBugReport,
   purchaseAdFree,
   restoreAdFreePurchases,
   showPreUseAd,
+  SUPPORT_EMAIL,
   type BillingStatus,
 } from './services/nativeAds';
 import {
@@ -237,12 +240,12 @@ export default function App() {
     };
   }, [openIncomingExternalFile]);
 
-  const closeToHome = useCallback(() => {
+  const closeToHome = useCallback((recordSuccess = false) => {
     setShowExitModal(false);
     setActiveDoc(null);
     setIsDirty(false);
     refreshRecent();
-    notifyAdAction();
+    notifyAdAction(recordSuccess);
   }, [refreshRecent]);
 
   const requestBackToHome = useCallback(() => {
@@ -469,9 +472,9 @@ export default function App() {
       await refreshRecent();
       showToast(res.message);
       if (closeAfterSave) {
-        closeToHome();
+        closeToHome(true);
       } else {
-        notifyAdAction();
+        notifyAdAction(true);
       }
       return true;
     } catch (err) {
@@ -495,7 +498,7 @@ export default function App() {
       const normalizedName = ensureExtension(activeDoc.name, activeDoc.kind);
       const res = await exportOrShareFile(normalizedName, activeDoc.kind, bytes);
       showToast(res.message);
-      notifyAdAction();
+      notifyAdAction(true);
     } catch (err) {
       showToast(err instanceof Error ? err.message : t('toastExportError'));
     } finally {
@@ -649,7 +652,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={saving}
-                  onClick={closeToHome}
+                  onClick={() => closeToHome(false)}
                   className="w-full rounded-xl bg-rose-50 py-2.5 text-sm font-semibold text-rose-600 hover:bg-rose-100"
                 >
                   {t('exitDiscard')}
@@ -862,6 +865,28 @@ export default function App() {
               </div>
             )}
           </section>
+          {/* Bug Report / Feedback Footer */}
+          <footer className="border-t border-slate-200 pt-4 pb-2 text-center">
+            <button
+              type="button"
+              onClick={async () => {
+                const noEmailMsg = t('bugReportNoEmailApp', { email: SUPPORT_EMAIL });
+                const result = await openNativeBugReport({
+                  subjectSuffix: t('bugReportEmailSubject'),
+                  bodyHint: t('bugReportEmailBodyHint'),
+                  chooserTitle: t('bugReportBtn'),
+                  noEmailMsg,
+                });
+                if (result.webCopied) {
+                  showToast(noEmailMsg);
+                }
+              }}
+              className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 active:scale-95"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+              <span>{t('bugReportBtn')}</span>
+            </button>
+          </footer>
         </div>
       </main>
 

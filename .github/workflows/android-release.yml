@@ -77,7 +77,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+          ./gradlew testDebugUnitTest assembleRelease bundleRelease --no-daemon --stacktrace
 
       - name: Verify Built Release APK Manifest & Signature
         run: |

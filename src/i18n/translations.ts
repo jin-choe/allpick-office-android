@@ -157,6 +157,10 @@ export interface Translations {
   timeMinutesAgo: string;
   timeHoursAgo: string;
   timeDaysAgo: string;
+  bugReportBtn: string;
+  bugReportEmailSubject: string;
+  bugReportEmailBodyHint: string;
+  bugReportNoEmailApp: string;
 }
 
 export type TranslationKey = keyof Translations;
@@ -243,6 +247,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n}m ago',
     timeHoursAgo: '{n}h ago',
     timeDaysAgo: '{n}d ago',
+    bugReportBtn: 'Report a Bug / Feedback',
+    bugReportEmailSubject: 'Bug Report / Feedback',
+    bugReportEmailBodyHint: 'Please describe the issue or feedback below:',
+    bugReportNoEmailApp: 'No email app found. Support email copied: {email}',
   },
 
   ko: {
@@ -326,6 +334,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n}분 전',
     timeHoursAgo: '{n}시간 전',
     timeDaysAgo: '{n}일 전',
+    bugReportBtn: '버그 신고 · 문의하기',
+    bugReportEmailSubject: '버그 신고 / 개선 의견',
+    bugReportEmailBodyHint: '발생한 문제나 개선 의견을 아래에 적어주세요:',
+    bugReportNoEmailApp: '이메일 앱이 없어 문의 주소를 복사했습니다: {email}',
   },
 
   zh: {
@@ -409,6 +421,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n}分钟前',
     timeHoursAgo: '{n}小时前',
     timeDaysAgo: '{n}天前',
+    bugReportBtn: '问题反馈 · 联系我们',
+    bugReportEmailSubject: '问题反馈 / 建议',
+    bugReportEmailBodyHint: '请在下方描述您遇到的问题或建议：',
+    bugReportNoEmailApp: '未找到邮件应用，已复制联系邮箱：{email}',
   },
 
   ja: {
@@ -492,6 +508,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n}分前',
     timeHoursAgo: '{n}時間前',
     timeDaysAgo: '{n}日前',
+    bugReportBtn: '不具合報告・お問い合わせ',
+    bugReportEmailSubject: '不具合報告・ご意見',
+    bugReportEmailBodyHint: '発生した問題やご意見をご記入ください:',
+    bugReportNoEmailApp: 'メールアプリが見つかりません。アドレスをコピーしました: {email}',
   },
 
   hi: {
@@ -575,6 +595,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n} मि. पहले',
     timeHoursAgo: '{n} घं. पहले',
     timeDaysAgo: '{n} दि. पहले',
+    bugReportBtn: 'बग रिपोर्ट / फ़ीडबैक',
+    bugReportEmailSubject: 'बग रिपोर्ट / सुझाव',
+    bugReportEmailBodyHint: 'कृपया नीचे अपनी समस्या या सुझाव लिखें:',
+    bugReportNoEmailApp: 'कोई ईमेल ऐप नहीं मिला। सहायता ईमेल कॉपी किया गया: {email}',
   },
 
   ru: {
@@ -658,6 +682,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n} мин назад',
     timeHoursAgo: '{n} ч назад',
     timeDaysAgo: '{n} дн назад',
+    bugReportBtn: 'Сообщить об ошибке / Отзыв',
+    bugReportEmailSubject: 'Сообщение об ошибке / Отзыв',
+    bugReportEmailBodyHint: 'Пожалуйста, опишите проблему или предложение ниже:',
+    bugReportNoEmailApp: 'Почтовое приложение не найдено. Адрес скопирован: {email}',
   },
 
   es: {
@@ -741,6 +769,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: 'Hace {n} min',
     timeHoursAgo: 'Hace {n} h',
     timeDaysAgo: 'Hace {n} d',
+    bugReportBtn: 'Reportar error / Comentarios',
+    bugReportEmailSubject: 'Reporte de error / Comentarios',
+    bugReportEmailBodyHint: 'Describe el problema o sugerencia a continuación:',
+    bugReportNoEmailApp: 'No se encontró app de correo. Correo copiado: {email}',
   },
 
   pt: {
@@ -824,6 +856,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: 'Há {n} min',
     timeHoursAgo: 'Há {n} h',
     timeDaysAgo: 'Há {n} d',
+    bugReportBtn: 'Relatar erro / Feedback',
+    bugReportEmailSubject: 'Relato de erro / Feedback',
+    bugReportEmailBodyHint: 'Descreva o problema ou sugestão abaixo:',
+    bugReportNoEmailApp: 'Nenhum app de e-mail encontrado. E-mail copiado: {email}',
   },
 
   vi: {
@@ -907,6 +943,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n} phút trước',
     timeHoursAgo: '{n} giờ trước',
     timeDaysAgo: '{n} ngày trước',
+    bugReportBtn: 'Báo lỗi / Góp ý',
+    bugReportEmailSubject: 'Báo lỗi / Góp ý',
+    bugReportEmailBodyHint: 'Vui lòng mô tả sự cố hoặc góp ý bên dưới:',
+    bugReportNoEmailApp: 'Không tìm thấy ứng dụng email. Đã sao chép email: {email}',
   },
 
   th: {
@@ -990,6 +1030,10 @@ export const TRANSLATIONS: Record<LangCode, Translations> = {
     timeMinutesAgo: '{n} นาทีที่แล้ว',
     timeHoursAgo: '{n} ชม. ที่แล้ว',
     timeDaysAgo: '{n} วันที่แล้ว',
+    bugReportBtn: 'แจ้งปัญหา / ข้อเสนอแนะ',
+    bugReportEmailSubject: 'แจ้งปัญหา / ข้อเสนอแนะ',
+    bugReportEmailBodyHint: 'กรุณาอธิบายปัญหาหรือข้อเสนอแนะด้านล่าง:',
+    bugReportNoEmailApp: 'ไม่พบแอปอีเมล คัดลอกอีเมลติดต่อแล้ว: {email}',
   },
 };
 

@@ -23,9 +23,19 @@ export interface PurchaseResult {
   isAdFree?: boolean;
 }
 
+export const SUPPORT_EMAIL = 'contact@allpick.org';
+
+export interface BugReportOptions {
+  subjectSuffix: string;
+  bodyHint: string;
+  chooserTitle: string;
+  noEmailMsg: string;
+}
+
 interface AdMobBridgePlugin {
   showBeforeAction(): Promise<void>;
-  notifyAction(): Promise<void>;
+  notifyAction(options?: { recordSuccess?: boolean }): Promise<void>;
+  openBugReport(options: BugReportOptions): Promise<{ opened: boolean; copiedFallback: boolean }>;
   getBillingStatus(): Promise<BillingStatus>;
   purchaseSubscription(options: { plan: 'monthly' | 'yearly' }): Promise<PurchaseResult>;
   restorePurchases(): Promise<{ isAdFree: boolean }>;
@@ -58,12 +68,44 @@ export async function showPreUseAd(): Promise<void> {
 /**
  * Notifies native AdMob manager after a document session finishes (save/export/close)
  * so post-use interstitial runs once the 45-second policy-safe cooldown has elapsed.
+ * When recordSuccess is true (save/export), also records eligibility for Play In-App Review
+ * (30-day cooldown, >= 2 successes) strictly after any interstitial closes.
  */
-export function notifyAdAction(): void {
+export function notifyAdAction(recordSuccess = false): void {
   if (!Capacitor.isNativePlatform()) return;
-  AdMobBridge.notifyAction().catch(() => {
+  AdMobBridge.notifyAction({ recordSuccess }).catch(() => {
     // Ignore when running outside native Android container
   });
+}
+
+/**
+ * Opens a pre-filled diagnostic bug report / feedback email to contact@allpick.org.
+ * Uses native Android chooser + clipboard fallback toast inside Capacitor, and mailto:/clipboard on web.
+ */
+export async function openNativeBugReport(
+  options: BugReportOptions,
+): Promise<{ opened: boolean; webCopied: boolean }> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const res = await AdMobBridge.openBugReport(options);
+      return { opened: Boolean(res?.opened), webCopied: false };
+    } catch {
+      return { opened: false, webCopied: false };
+    }
+  }
+  const subject = encodeURIComponent(`[AllPick Office] ${options.subjectSuffix}`);
+  const body = encodeURIComponent(`${options.bodyHint}\n\n\n---\nApp: AllPick Office (Web)`);
+  try {
+    window.location.href = `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`;
+    return { opened: true, webCopied: false };
+  } catch {
+    try {
+      await navigator.clipboard?.writeText(SUPPORT_EMAIL);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+    return { opened: false, webCopied: true };
+  }
 }
 
 export async function getBillingStatus(): Promise<BillingStatus> {

@@ -53,7 +53,9 @@ import {
 } from './services/nativeFileIntent';
 import {
   getBillingStatus,
+  listenBillingStatusChanged,
   notifyAdAction,
+  openManageSubscription,
   openNativeBugReport,
   purchaseAdFree,
   restoreAdFreePurchases,
@@ -213,6 +215,66 @@ export default function App() {
     refreshRecent();
     refreshBilling();
   }, [refreshRecent, refreshBilling]);
+
+  // Real-time Java -> React Play Billing sync (purchase completion, pending, price updates, expiry)
+  useEffect(() => {
+    let unsubBilling: (() => void) | null = null;
+    let unsubAppState: (() => void) | null = null;
+    let active = true;
+
+    (async () => {
+      const unsub = await listenBillingStatusChanged((status) => {
+        if (!active) return;
+        setBillingStatus((prev) => {
+          if (!prev.isAdFree && status.isAdFree && status.eventCode === 'purchased') {
+            setShowProModal(false);
+            showToast(tRef.current('toastBillingSuccess'));
+          } else if (status.eventCode === 'purchased' && status.isAdFree) {
+            setShowProModal(false);
+            showToast(tRef.current('toastBillingSuccess'));
+          } else if (status.eventCode === 'pending') {
+            showToast(tRef.current('toastBillingPending'));
+          } else if (status.eventCode === 'already_owned') {
+            if (status.isAdFree) setShowProModal(false);
+            showToast(tRef.current('toastBillingAlreadyOwned'));
+          } else if (status.eventCode === 'failed') {
+            showToast(tRef.current('toastBillingFailed'));
+          }
+          return status;
+        });
+      });
+      if (active) {
+        unsubBilling = unsub;
+      } else {
+        unsub?.();
+      }
+
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const handle = await CapApp.addListener('appStateChange', ({ isActive }) => {
+            if (active && isActive) {
+              refreshBilling();
+            }
+          });
+          if (active) {
+            unsubAppState = () => {
+              handle.remove().catch(() => {});
+            };
+          } else {
+            handle.remove().catch(() => {});
+          }
+        } catch {
+          // Ignore outside Capacitor runtime
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubBilling?.();
+      unsubAppState?.();
+    };
+  }, [refreshBilling, showToast]);
 
   // Listen for files opened via Android "Open With" / Share Intent
   useEffect(() => {
@@ -507,6 +569,7 @@ export default function App() {
   };
 
   const handleSubscribe = async (plan: 'monthly' | 'yearly') => {
+    if (billingBusy) return;
     setBillingBusy(true);
     try {
       const res = await purchaseAdFree(plan);
@@ -519,9 +582,13 @@ export default function App() {
               ? t('toastBillingNotReady')
               : res.code === 'opened'
                 ? t('toastBillingOpened')
-                : res.code === 'launch_failed'
-                  ? t('toastBillingFailed')
-                  : res.message;
+                : res.code === 'already_owned'
+                  ? t('toastBillingAlreadyOwned')
+                  : res.code === 'canceled'
+                    ? ''
+                    : res.code === 'launch_failed'
+                      ? t('toastBillingFailed')
+                      : res.message;
       if (localizedMsg) showToast(localizedMsg);
       await refreshBilling();
       if (res.isAdFree) setShowProModal(false);
@@ -531,6 +598,7 @@ export default function App() {
   };
 
   const handleRestorePurchases = async () => {
+    if (billingBusy) return;
     setBillingBusy(true);
     try {
       const isAdFree = await restoreAdFreePurchases();
@@ -983,6 +1051,13 @@ export default function App() {
               <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-center">
                 <p className="text-sm font-bold text-emerald-700">{t('proActiveTitle')}</p>
                 <p className="mt-1 text-xs text-emerald-600">{t('proActiveBody')}</p>
+                <button
+                  type="button"
+                  onClick={() => openManageSubscription()}
+                  className="mt-3 inline-flex items-center justify-center rounded-lg border border-emerald-300 bg-white px-3.5 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-50"
+                >
+                  {t('proManageSubscription')}
+                </button>
               </div>
             ) : (
               <div className="mt-4 space-y-2.5">
@@ -1024,6 +1099,9 @@ export default function App() {
                     {localizedMonthlyPrice}
                   </span>
                 </button>
+                <p className="pt-1 text-center text-[11px] text-slate-400">
+                  {t('proAutoRenewNote')}
+                </p>
               </div>
             )}
 

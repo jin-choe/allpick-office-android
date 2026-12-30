@@ -45,6 +45,7 @@ public class MainActivity extends BridgeActivity {
     private long lastInterstitialShownElapsedMs = 0L;
     private Runnable pendingPreUseProceed = null;
     private Runnable pendingPreUseTimeout = null;
+    private final Runnable preloadRetryRunnable = this::preloadInterstitial;
 
     private final AdFreeBillingManager.AdFreeListener adFreeListener = this::applyAdFreeState;
 
@@ -104,14 +105,18 @@ public class MainActivity extends BridgeActivity {
             wrapper.addView(container, adContainerParams);
             this.adContainer = container;
 
-            // Apply bottom navigation bar inset to adContainer so banner never overlaps gesture bar
-            ViewCompat.setOnApplyWindowInsetsListener(container, (v, insets) -> {
+            // Apply bottom navigation bar & IME inset to persistent root wrapper so BOTH free
+            // (banner visible) and paid (banner GONE) users keep clean bottom inset above system bars.
+            ViewCompat.setOnApplyWindowInsetsListener(wrapper, (v, insets) -> {
                 Insets nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars());
-                v.setPadding(0, 0, 0, nav.bottom);
+                Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+                int bottom = Math.max(nav.bottom, ime.bottom);
+                v.setPadding(0, 0, 0, bottom);
                 return insets;
             });
 
             content.addView(wrapper);
+            ViewCompat.requestApplyInsets(wrapper);
             applyAdFreeState(AdFreeBillingManager.isAdFree(this));
         } catch (Throwable ignored) {
             // Never crash app startup if Play Services / Ads fails to initialize
@@ -129,6 +134,12 @@ public class MainActivity extends BridgeActivity {
             }
             adContainer.removeAllViews();
             interstitialAd = null;
+            mainHandler.removeCallbacks(preloadRetryRunnable);
+            if (pendingPreUseProceed != null) {
+                Runnable proceed = pendingPreUseProceed;
+                clearPendingPreUse();
+                proceed.run();
+            }
             return;
         }
         adContainer.setVisibility(View.VISIBLE);
@@ -168,6 +179,11 @@ public class MainActivity extends BridgeActivity {
                         interstitialRetryCount = 0;
                         if (AdFreeBillingManager.isAdFree(MainActivity.this)) {
                             interstitialAd = null;
+                            if (pendingPreUseProceed != null) {
+                                Runnable proceed = pendingPreUseProceed;
+                                clearPendingPreUse();
+                                proceed.run();
+                            }
                             return;
                         }
                         interstitialAd = ad;
@@ -187,10 +203,11 @@ public class MainActivity extends BridgeActivity {
                             clearPendingPreUse();
                             proceed.run();
                         }
-                        if (interstitialRetryCount < 3) {
+                        if (interstitialRetryCount < 3 && !AdFreeBillingManager.isAdFree(MainActivity.this)) {
                             interstitialRetryCount++;
                             long delayMs = 15_000L * interstitialRetryCount;
-                            mainHandler.postDelayed(MainActivity.this::preloadInterstitial, delayMs);
+                            mainHandler.removeCallbacks(preloadRetryRunnable);
+                            mainHandler.postDelayed(preloadRetryRunnable, delayMs);
                         }
                     }
                 }
@@ -330,6 +347,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         clearPendingPreUse();
+        mainHandler.removeCallbacks(preloadRetryRunnable);
         AdFreeBillingManager.removeListener(adFreeListener);
         if (adView != null) adView.destroy();
         super.onDestroy();

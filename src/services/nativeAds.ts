@@ -1,11 +1,21 @@
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 export type BillingMessageCode =
   | 'android_only'
   | 'connecting'
   | 'not_ready'
   | 'opened'
+  | 'already_owned'
+  | 'canceled'
   | 'launch_failed';
+
+export type BillingEventCode =
+  | 'purchased'
+  | 'pending'
+  | 'already_owned'
+  | 'failed'
+  | 'prices_updated'
+  | 'synced';
 
 export interface BillingStatus {
   isAdFree: boolean;
@@ -14,6 +24,7 @@ export interface BillingStatus {
   yearlyPriceRaw?: string;
   monthlyPrice: string;
   yearlyPrice: string;
+  eventCode?: BillingEventCode;
 }
 
 export interface PurchaseResult {
@@ -38,7 +49,12 @@ interface AdMobBridgePlugin {
   openBugReport(options: BugReportOptions): Promise<{ opened: boolean; copiedFallback: boolean }>;
   getBillingStatus(): Promise<BillingStatus>;
   purchaseSubscription(options: { plan: 'monthly' | 'yearly' }): Promise<PurchaseResult>;
-  restorePurchases(): Promise<{ isAdFree: boolean }>;
+  restorePurchases(): Promise<BillingStatus>;
+  openManageSubscription(): Promise<{ opened: boolean }>;
+  addListener(
+    eventName: 'billingStatusChanged',
+    listenerFunc: (status: BillingStatus) => void,
+  ): Promise<PluginListenerHandle>;
 }
 
 const AdMobBridge = registerPlugin<AdMobBridgePlugin>('AdMobBridge');
@@ -143,5 +159,40 @@ export async function restoreAdFreePurchases(): Promise<boolean> {
     return Boolean(res?.isAdFree);
   } catch {
     return false;
+  }
+}
+
+export async function openManageSubscription(): Promise<boolean> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const res = await AdMobBridge.openManageSubscription();
+      return Boolean(res?.opened);
+    } catch {
+      return false;
+    }
+  }
+  try {
+    window.open(
+      'https://play.google.com/store/account/subscriptions?sku=allpick_ad_free&package=com.allpick.office',
+      '_blank',
+      'noopener,noreferrer',
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function listenBillingStatusChanged(
+  onUpdate: (status: BillingStatus) => void,
+): Promise<(() => void) | null> {
+  if (!Capacitor.isNativePlatform()) return null;
+  try {
+    const handle = await AdMobBridge.addListener('billingStatusChanged', onUpdate);
+    return () => {
+      handle.remove().catch(() => {});
+    };
+  } catch {
+    return null;
   }
 }

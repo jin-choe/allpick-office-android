@@ -1,5 +1,7 @@
 package com.allpick.office;
 
+import androidx.annotation.NonNull;
+
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -8,6 +10,36 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 @CapacitorPlugin(name = "AdMobBridge")
 public class AdMobBridgePlugin extends Plugin {
+    private final AdFreeBillingManager.BillingEventListener billingEventListener =
+        (isAdFree, eventCode, monthlyRaw, yearlyRaw) -> {
+            JSObject payload = buildBillingStatusPayload(isAdFree, monthlyRaw, yearlyRaw);
+            payload.put("eventCode", eventCode);
+            notifyListeners("billingStatusChanged", payload);
+        };
+
+    @Override
+    public void load() {
+        super.load();
+        AdFreeBillingManager.addBillingEventListener(billingEventListener);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        AdFreeBillingManager.removeBillingEventListener(billingEventListener);
+        super.handleOnDestroy();
+    }
+
+    private JSObject buildBillingStatusPayload(boolean isAdFree, @NonNull String monthlyRaw, @NonNull String yearlyRaw) {
+        JSObject res = new JSObject();
+        res.put("isAdFree", isAdFree);
+        res.put("productId", AdFreeBillingManager.PRODUCT_ID_AD_FREE);
+        res.put("monthlyPriceRaw", monthlyRaw);
+        res.put("yearlyPriceRaw", yearlyRaw);
+        res.put("monthlyPrice", AdFreeBillingManager.getMonthlyPriceLabel());
+        res.put("yearlyPrice", AdFreeBillingManager.getYearlyPriceLabel());
+        return res;
+    }
+
     @PluginMethod
     public void showBeforeAction(PluginCall call) {
         if (getActivity() instanceof MainActivity) {
@@ -65,15 +97,12 @@ public class AdMobBridgePlugin extends Plugin {
 
     @PluginMethod
     public void getBillingStatus(PluginCall call) {
-        JSObject res = new JSObject();
         boolean isAdFree = getContext() != null && AdFreeBillingManager.isAdFree(getContext());
-        res.put("isAdFree", isAdFree);
-        res.put("productId", AdFreeBillingManager.PRODUCT_ID_AD_FREE);
-        res.put("monthlyPriceRaw", AdFreeBillingManager.getMonthlyPriceRaw());
-        res.put("yearlyPriceRaw", AdFreeBillingManager.getYearlyPriceRaw());
-        res.put("monthlyPrice", AdFreeBillingManager.getMonthlyPriceLabel());
-        res.put("yearlyPrice", AdFreeBillingManager.getYearlyPriceLabel());
-        call.resolve(res);
+        call.resolve(buildBillingStatusPayload(
+            isAdFree,
+            AdFreeBillingManager.getMonthlyPriceRaw(),
+            AdFreeBillingManager.getYearlyPriceRaw()
+        ));
     }
 
     @PluginMethod
@@ -107,8 +136,28 @@ public class AdMobBridgePlugin extends Plugin {
             return;
         }
         AdFreeBillingManager.refreshPurchases(isAdFree -> {
+            JSObject res = buildBillingStatusPayload(
+                isAdFree,
+                AdFreeBillingManager.getMonthlyPriceRaw(),
+                AdFreeBillingManager.getYearlyPriceRaw()
+            );
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
+    public void openManageSubscription(PluginCall call) {
+        if (!(getActivity() instanceof MainActivity)) {
             JSObject res = new JSObject();
-            res.put("isAdFree", isAdFree);
+            res.put("opened", false);
+            call.resolve(res);
+            return;
+        }
+        final MainActivity activity = (MainActivity) getActivity();
+        activity.runOnUiThread(() -> {
+            boolean opened = AdFreeBillingManager.openManageSubscription(activity);
+            JSObject res = new JSObject();
+            res.put("opened", opened);
             call.resolve(res);
         });
     }
